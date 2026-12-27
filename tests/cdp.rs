@@ -7,7 +7,7 @@ use common::TestChrome;
 use serde_json::json;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
-use vdev::cdp::browser::{launch, list_targets};
+use vdev::cdp::browser::{launch, list_targets, new_tab};
 use vdev::cdp::client::{CdpError, Client};
 
 type Events = Arc<Mutex<Vec<String>>>;
@@ -134,11 +134,16 @@ async fn port_used_by_another_server() {
 #[tokio::test]
 async fn launch_reuses_running_browser() {
     let chrome = TestChrome::shared();
-    assert_eq!(launch(chrome.port, None).await.unwrap(), None);
+    assert_eq!(launch(chrome.port, false).await.unwrap(), None);
+    assert_eq!(launch(chrome.port, true).await.unwrap().unwrap().url, "about:blank");
+}
+
+#[tokio::test]
+async fn new_tabs_keep_the_url() {
+    let chrome = TestChrome::shared();
     let page =
         common::serve(vec![("/a%26b?q=%20", "text/html; charset=utf-8", "<title>한글</title>".into())]).await;
-    let url = format!("127.0.0.1:{page}/a%26b?q=%20#x y");
-    let target = launch(chrome.port, Some(&url)).await.unwrap().unwrap();
+    let target = new_tab(chrome.port, &format!("127.0.0.1:{page}/a%26b?q=%20#x y")).await.unwrap();
     let find = async {
         loop {
             let all = list_targets(chrome.port).await.unwrap();

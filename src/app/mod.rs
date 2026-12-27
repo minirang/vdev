@@ -3,52 +3,72 @@
 pub mod console;
 pub mod dom;
 pub mod network;
+pub mod panels;
 pub mod popup;
 pub mod ring;
+pub mod styles;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
 
-use crate::cdp::browser::Target;
+use crate::cdp::browser::{Target, normalize_url};
 use crate::cdp::client::CdpEvent;
 use crate::input::keys::{Action, Keys, View};
 use crate::input::line::{LineEdit, LineResult};
-use crate::text::readable_url;
+use crate::text::{origin, pretty_json, readable_url};
 use console::{ConsoleEntry, Level, entry_from_event};
 use dom::{DomChange, DomTree, Fold, NodeId};
 use network::{NetworkLog, RequestEntry};
+use panels::{Metrics, Resource, StorageItem, StorageRow};
 use popup::{Body, BodyState, Pager, Popup, describe, missing_body, next_hit};
 use ring::Ring;
+use styles::{StyleLine, style_lines};
 
 const BUSY: &str = "이전 입력을 실행하는 중입니다. Ctrl-c로 취소할 수 있습니다";
 
 const HELP: &str = "\
 어디서나
-  1 2 3, Tab       Elements, Console, Network 전환
+  1 ~ 6, Tab       탭 전환. Shift-Tab은 반대로
   j k, gg G        이동. Ctrl-d Ctrl-u는 반 페이지
   /  n N           검색, 다음, 이전. 상세 화면 안에서도 동작
   Enter            펼치기, 로그 전체 보기, 요청 상세
   yy               복사 (HTML, 로그나 객체의 JSON, 응답 본문)
-  Esc, q           닫기, 종료
+  r  R             새로고침, 캐시 없이 새로고침
+  Esc, q           닫기. 목록에서 q를 두 번 누르면 종료
 
-Elements
+1 Elements
   h l              접기, 펼치기
   ys               CSS 선택자 복사
+  J K              Styles 패널 스크롤 (폭 100칸 이상에서 보임)
+  s                적용된 스타일을 큰 화면으로
   /                텍스트, CSS 선택자, XPath로 검색
 
-Console
-  i                JS 입력. sh`명령`은 로컬 셸의 출력으로 바뀜
+2 Console
+  i                JS 입력 (어느 탭에서나). sh`명령`은 로컬 셸의 출력으로 바뀜
   위아래 화살표    이전 입력
   Ctrl-c           실행 취소
+  f F              수준 필터
 
-Network
+3 Network
+  f F              종류 필터
   yc               curl 명령으로 복사
 
+4 Sources
+  Enter            파일 내용 보기
+
+5 Application
+  Enter            값 보기
+  dd               항목 지우기
+
+6 Performance      1초마다 갱신
+
 명령
+  :goto 주소       페이지 이동
   :w 파일          선택한 항목 저장. :w!는 덮어쓰기
   :!명령           선택한 항목을 로컬 명령의 표준 입력으로 넘김
   :tabs            다른 탭에 연결
@@ -71,6 +91,8 @@ pub enum Msg {
     },
     Paste(String),
     Resize(u16, u16),
+    /// 1초마다 온다. 보고 있는 패널을 새로 고친다.
+    Tick,
     Cdp {
         conn: u64,
         event: CdpEvent,
@@ -95,6 +117,17 @@ pub enum Outcome {
         query: String,
         result: Result<Vec<NodeId>, String>,
     },
+    Styles {
+        node: NodeId,
+        matched: Value,
+        box_model: Value,
+    },
+    Sources(Result<Vec<Resource>, String>),
+    Storage(Vec<StorageRow>),
+    Metrics {
+        metrics: Value,
+        vitals: Value,
+    },
     Evaluated(Result<ConsoleEntry, String>),
     Body {
         serial: u64,
@@ -118,8 +151,16 @@ pub enum Exported {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExportItem {
     OuterHtml(NodeId),
-    RemoteJson { object_id: String, fallback: String },
+    RemoteJson {
+        object_id: String,
+        fallback: String,
+    },
     Body(String),
+    /// `request`는 Chrome이 파일을 더 갖고 있지 않을 때 본문을 가져올 요청.
+    Resource {
+        resource: Resource,
+        request: Option<String>,
+    },
     Curl(Box<RequestEntry>),
     Text(String),
 }
@@ -144,6 +185,20 @@ pub enum Effect {
     Highlight(NodeId),
     HideHighlight,
     SearchDom(String),
+    LoadStyles(NodeId),
+    LoadSources,
+    LoadStorage {
+        origin: String,
+    },
+    DeleteStorage {
+        origin: String,
+        item: StorageItem,
+    },
+    LoadMetrics,
+    Reload {
+        hard: bool,
+    },
+    Navigate(String),
     /// 사용자가 입력한 JS. `sh` 구문이 들어 있으면 로컬 명령을 실행하므로 Insert 제출로만 만든다.
     Eval(String),
     /// 돌고 있는 `Eval`이나 `Destination::Pipe`를 중단한다.
@@ -186,16 +241,35 @@ pub struct App {
     pub conn: u64,
     /// 사용자가 실행한 JS나 로컬 명령이 돌고 있다. 한 번에 하나만 실행한다.
     pub running: bool,
-    /// Elements는 `dom.selected`를 쓴다.
-    cursors: [usize; 3],
-    offsets: [usize; 3],
+    pub styles: Vec<StyleLine>,
+    pub styles_scroll: usize,
+    pub sources: Vec<Resource>,
+    pub storage: Vec<StorageRow>,
+    pub metrics: Metrics,
+    pub console_filter: usize,
+    pub network_filter: usize,
+    /// Elements는 `dom.selected`를, Console과 Network는 위치 대신 `Ring`의 번호를 쓴다.
+    cursors: [usize; 6],
+    offsets: [usize; 6],
     /// 맨 아래로 내려가면 새 항목을 따라가고, 위로 가거나 검색하면 멈춘다.
-    following: [bool; 3],
-    searches: [Option<SearchState>; 3],
+    following: [bool; 6],
+    searches: [Option<SearchState>; 6],
     hits: Vec<NodeId>,
     /// DOM 검색을 기다리는 동안 문서가 바뀌었는지.
     search_is_stale: bool,
     highlighted: Option<NodeId>,
+    /// 스타일을 요청한 요소. 바뀐 스타일을 다시 받으려면 비운다.
+    styled: Option<NodeId>,
+    styles_pending: bool,
+    styles_popup: bool,
+    /// 스타일시트 id와 URL.
+    sheets: HashMap<String, String>,
+    sources_stale: bool,
+    panel_pending: bool,
+    refreshed: Option<View>,
+    /// 연결한 다음 열 주소. 연결한 뒤에 열어야 첫 요청부터 기록된다.
+    pub start_url: Option<String>,
+    quitting: bool,
     size: (u16, u16),
     keys: Keys,
     history: Vec<String>,
@@ -224,13 +298,29 @@ impl App {
             target: None,
             conn: 0,
             running: false,
-            cursors: [0; 3],
-            offsets: [0; 3],
-            following: [true; 3],
-            searches: [None, None, None],
+            styles: Vec::new(),
+            styles_scroll: 0,
+            sources: Vec::new(),
+            storage: Vec::new(),
+            metrics: Metrics::default(),
+            console_filter: 0,
+            network_filter: 0,
+            cursors: [0; 6],
+            offsets: [0; 6],
+            following: [true; 6],
+            searches: Default::default(),
             hits: Vec::new(),
             search_is_stale: false,
             highlighted: None,
+            styled: None,
+            styles_pending: false,
+            styles_popup: false,
+            sheets: HashMap::new(),
+            sources_stale: true,
+            panel_pending: false,
+            refreshed: None,
+            start_url: None,
+            quitting: false,
             size: (80, 24),
             keys: Keys::default(),
             history: Vec::new(),
@@ -240,7 +330,9 @@ impl App {
     }
 
     pub fn update(&mut self, msg: Msg) -> Vec<Effect> {
+        let tick = matches!(msg, Msg::Tick);
         let mut effects = match msg {
+            Msg::Tick => vec![],
             Msg::Key { key, burst } => self.on_key(key, burst),
             Msg::Paste(text) => {
                 self.on_paste(&text);
@@ -265,6 +357,8 @@ impl App {
             Msg::Cdp { .. } | Msg::Closed { .. } | Msg::Done { .. } => vec![],
         };
         self.sync_highlight(&mut effects);
+        self.sync_styles(&mut effects);
+        self.refresh_panel(tick, &mut effects);
         effects
     }
 
@@ -274,10 +368,21 @@ impl App {
         self.dom = DomTree::default();
         self.console.clear();
         self.network.clear();
-        self.cursors = [0; 3];
-        self.offsets = [0; 3];
-        self.following = [true; 3];
-        self.searches = [None, None, None];
+        self.cursors = [0; 6];
+        self.offsets = [0; 6];
+        self.following = [true; 6];
+        self.searches = Default::default();
+        self.styles.clear();
+        self.sources.clear();
+        self.storage.clear();
+        self.metrics = Metrics::default();
+        self.sheets.clear();
+        self.styled = None;
+        self.styles_pending = false;
+        self.styles_popup = false;
+        self.sources_stale = true;
+        self.panel_pending = false;
+        self.refreshed = None;
         self.popup = None;
         self.target = None;
         self.highlighted = None;
@@ -287,10 +392,65 @@ impl App {
     }
 
     pub fn cursor(&self) -> usize {
-        match self.view {
+        self.cursor_of(self.view)
+    }
+
+    fn cursor_of(&self, view: View) -> usize {
+        let last = self.len_of(view).saturating_sub(1);
+        let saved = self.cursors[view as usize];
+        match view {
             View::Elements => self.dom.row_of(self.dom.selected).unwrap_or(0),
-            view => self.cursors[view as usize],
+            View::Console | View::Network => {
+                let at = saved.saturating_sub(self.first_id(view));
+                self.visible(view).partition_point(|n| *n < at).min(last)
+            }
+            _ => saved.min(last),
         }
+    }
+
+    fn select_row(&mut self, row: usize) {
+        let v = self.view as usize;
+        match self.view {
+            View::Elements => self.dom.selected = self.dom.rows()[row].node,
+            View::Console | View::Network => {
+                self.cursors[v] = self.first_id(self.view) + self.visible(self.view)[row];
+            }
+            _ => self.cursors[v] = row,
+        }
+    }
+
+    /// 필터를 통과한 로그나 요청의 `Ring` 위치.
+    pub fn visible(&self, view: View) -> Vec<usize> {
+        let (console, network) = (self.console.iter().enumerate(), self.network.entries().iter().enumerate());
+        match view {
+            View::Console => {
+                console.filter(|(_, e)| e.matches(self.console_filter)).map(|(n, _)| n).collect()
+            }
+            View::Network => {
+                network.filter(|(_, e)| e.matches(self.network_filter)).map(|(n, _)| n).collect()
+            }
+            _ => vec![],
+        }
+    }
+
+    fn last_visible(&self, view: View) -> Option<usize> {
+        match view {
+            View::Console => (0..self.console.len())
+                .rev()
+                .find(|n| self.console.get(*n).unwrap().matches(self.console_filter)),
+            _ => {
+                let entries = self.network.entries();
+                (0..entries.len()).rev().find(|n| entries.get(*n).unwrap().matches(self.network_filter))
+            }
+        }
+    }
+
+    fn first_id(&self, view: View) -> usize {
+        if view == View::Console { self.console.first_id() } else { self.network.entries().first_id() }
+    }
+
+    fn selected_log(&self) -> Option<&ConsoleEntry> {
+        self.console.get(*self.visible(View::Console).get(self.cursor_of(View::Console))?)
     }
 
     /// 화면 맨 위에 보일 행. 커서가 화면을 벗어난 만큼만 움직인다.
@@ -300,9 +460,25 @@ impl App {
         offset.clamp((cursor + 1).saturating_sub(page), cursor)
     }
 
-    /// 탭 줄과 상태 줄을 뺀 높이.
+    /// 목록이나 상세 내용이 보이는 높이.
     pub fn page(&self) -> usize {
-        usize::from(self.size.1.saturating_sub(2)).max(1)
+        usize::from(self.size.1.saturating_sub(2)).saturating_sub(self.bars()).max(1)
+    }
+
+    /// 목록 위에 붙는 필터 줄과 열 제목의 수.
+    pub fn bars(&self) -> usize {
+        match self.view {
+            _ if self.popup.is_some() || self.size.1 < 10 => 0,
+            View::Network => 2,
+            View::Console => 1,
+            _ => 0,
+        }
+    }
+
+    /// Styles 패널의 폭. 좁은 화면에서는 보이지 않는다.
+    pub fn pane_width(&self) -> Option<u16> {
+        let shown = self.view == View::Elements && self.popup.is_none() && self.size.0 >= 100;
+        shown.then_some(self.size.0 * 2 / 5)
     }
 
     pub fn search(&self) -> Option<&SearchState> {
@@ -323,8 +499,12 @@ impl App {
     fn len_of(&self, view: View) -> usize {
         match view {
             View::Elements => self.dom.rows().len(),
-            View::Console => self.console.len(),
-            View::Network => self.network.entries().len(),
+            View::Console if self.console_filter == 0 => self.console.len(),
+            View::Network if self.network_filter == 0 => self.network.entries().len(),
+            View::Console | View::Network => self.visible(view).len(),
+            View::Sources => self.sources.len(),
+            View::Application => self.storage.len(),
+            View::Performance => self.metrics.rows().len(),
         }
     }
 
@@ -347,6 +527,43 @@ impl App {
         }
     }
 
+    /// 화면에 보이는 요소의 스타일을 받아 둔다. 답이 올 때까지 다음 요청을 미뤄, 커서를 빠르게 옮겨도 밀리지 않는다.
+    fn sync_styles(&mut self, effects: &mut Vec<Effect>) {
+        let shown = self.pane_width().is_some() && self.target.is_some();
+        let wanted = if shown { self.dom.element_for(self.dom.selected) } else { None };
+        if let Some(node) = wanted
+            && wanted != self.styled
+            && !self.styles_pending
+        {
+            self.styled = wanted;
+            self.styles_pending = true;
+            effects.push(Effect::LoadStyles(node));
+        }
+    }
+
+    /// 패널에 들어왔을 때와 1초마다 데이터를 다시 받는다. 항목을 고르는 중에는 목록을 바꾸지 않는다.
+    fn refresh_panel(&mut self, tick: bool, effects: &mut Vec<Effect>) {
+        let entered = self.refreshed != Some(self.view);
+        let busy = self.panel_pending
+            || self.popup.is_some()
+            || self.keys.pending().is_some()
+            || self.mode != Mode::Normal;
+        let Some(target) = self.target.as_ref().filter(|_| !busy && (tick || entered)) else { return };
+        let effect = match self.view {
+            View::Sources if self.sources_stale => Effect::LoadSources,
+            View::Application => Effect::LoadStorage { origin: origin(&target.url).into() },
+            View::Performance => Effect::LoadMetrics,
+            _ => {
+                self.refreshed = Some(self.view);
+                return;
+            }
+        };
+        self.sources_stale &= self.view != View::Sources;
+        self.refreshed = Some(self.view);
+        self.panel_pending = true;
+        effects.push(effect);
+    }
+
     // --- 입력 ---
 
     fn on_key(&mut self, key: KeyEvent, burst: bool) -> Vec<Effect> {
@@ -356,8 +573,8 @@ impl App {
         }
         let effects = match self.mode {
             Mode::Normal => match self.keys.feed(key) {
-                // 붙여넣은 글자에 q가 들어 있어도 기록을 잃지 않게 한다.
-                Some(Action::Quit) if burst => vec![],
+                // 붙여넣은 글자 때문에 기록이나 데이터를 잃지 않게 한다.
+                Some(Action::Quit | Action::Delete | Action::Reload | Action::HardReload) if burst => vec![],
                 Some(action) => self.act(action),
                 None => vec![],
             },
@@ -467,9 +684,10 @@ impl App {
         }
         self.history_at = self.history.len();
         self.draft.clear();
-        self.push_console(ConsoleEntry::new(Level::Input, source.trim_end()));
-        self.cursors[View::Console as usize] = self.console.len() - 1;
+        // 필터가 켜져 있으면 결과가 보이지 않는다.
+        self.console_filter = 0;
         self.following[View::Console as usize] = true;
+        self.push_console(ConsoleEntry::new(Level::Input, source.trim_end()));
         self.running = true;
         vec![Effect::Eval(source)]
     }
@@ -493,6 +711,9 @@ impl App {
             "" => {}
             "q" | "q!" | "quit" => return vec![Effect::Quit],
             "tabs" => return vec![Effect::ListTabs],
+            "reload" => return self.reload(false),
+            "goto" if argument.trim().is_empty() => self.error("주소를 입력하세요. 예: :goto localhost:3000"),
+            "goto" => return vec![Effect::Navigate(normalize_url(argument.trim()))],
             "help" => self.show_output(HELP.into()),
             "w" | "w!" if argument.trim().is_empty() => {
                 self.error("파일 이름을 입력하세요. 예: :w page.html")
@@ -502,9 +723,9 @@ impl App {
             }
             "clear" => {
                 match self.view {
-                    View::Elements => return self.wrong_view(":clear", "Console과 Network"),
                     View::Console => self.console.clear(),
                     View::Network => self.network.clear(),
+                    _ => return self.wrong_view(":clear", "Console과 Network"),
                 }
                 self.cursors[self.view as usize] = 0;
                 self.following[self.view as usize] = true;
@@ -528,22 +749,31 @@ impl App {
             if self.running {
                 return vec![Effect::Cancel];
             }
-            self.notice("끝내려면 :q 또는 q를 누르세요");
+            self.notice("끝내려면 :q를 입력하거나 q를 두 번 누르세요");
             return vec![];
         }
         if self.popup.is_some() {
             return self.act_in_popup(action);
         }
         let half = (self.page() / 2).max(1) as isize;
+        let quitting = std::mem::take(&mut self.quitting);
         match action {
-            Action::Quit => return vec![Effect::Quit],
+            Action::Quit if quitting => return vec![Effect::Quit],
+            Action::Quit => {
+                self.quitting = true;
+                self.notice("한 번 더 q를 누르면 종료합니다");
+            }
+            Action::PrevView => self.view = self.neighbor(View::ALL.len() - 1),
+            Action::NextFilter => return self.cycle_filter(true),
+            Action::PrevFilter => return self.cycle_filter(false),
+            Action::Reload | Action::HardReload => return self.reload(action == Action::HardReload),
+            Action::Styles => return self.open_styles(),
+            Action::PaneDown => self.scroll_styles(3),
+            Action::PaneUp => self.scroll_styles(-3),
+            Action::Delete => return self.delete_item(),
             Action::Show(view) => self.view = view,
             Action::NextView => {
-                self.view = match self.view {
-                    View::Elements => View::Console,
-                    View::Console => View::Network,
-                    View::Network => View::Elements,
-                }
+                self.view = self.neighbor(1);
             }
             Action::Down => self.step(1),
             Action::Up => self.step(-1),
@@ -554,8 +784,10 @@ impl App {
             Action::Left if self.view == View::Elements => self.fold(),
             Action::Right if self.view == View::Elements => return self.unfold(),
             Action::Open => return self.open(),
-            Action::Insert if self.view == View::Console => self.enter_prompt(Mode::Insert),
-            Action::Insert => return self.wrong_view("i", "Console"),
+            Action::Insert => {
+                self.view = View::Console;
+                self.enter_prompt(Mode::Insert);
+            }
             Action::Help => self.show_output(HELP.into()),
             Action::Command => self.enter_prompt(Mode::Command),
             Action::Search => self.enter_prompt(Mode::Search),
@@ -576,6 +808,67 @@ impl App {
         vec![]
     }
 
+    fn neighbor(&self, distance: usize) -> View {
+        View::ALL[(self.view as usize + distance) % View::ALL.len()]
+    }
+
+    fn cycle_filter(&mut self, forward: bool) -> Vec<Effect> {
+        let (filter, count) = match self.view {
+            View::Console => (&mut self.console_filter, console::FILTERS.len()),
+            View::Network => (&mut self.network_filter, network::FILTERS.len()),
+            _ => return self.wrong_view("f", "Console과 Network"),
+        };
+        *filter = (*filter + if forward { 1 } else { count - 1 }) % count;
+        self.searches[self.view as usize] = None;
+        if self.following[self.view as usize] && self.len() > 0 {
+            self.select_row(self.len() - 1);
+        }
+        vec![]
+    }
+
+    fn reload(&mut self, hard: bool) -> Vec<Effect> {
+        if self.target.is_none() {
+            self.error("연결된 탭이 없습니다. :tabs로 탭을 고르세요");
+            return vec![];
+        }
+        self.notice(if hard { "캐시 없이 새로고침합니다" } else { "새로고침합니다" });
+        vec![Effect::Reload { hard }]
+    }
+
+    fn open_styles(&mut self) -> Vec<Effect> {
+        match self.dom.element_for(self.dom.selected) {
+            _ if self.view != View::Elements => self.wrong_view("s", "Elements"),
+            Some(node) => {
+                self.styles_popup = true;
+                self.styles_pending = true;
+                vec![Effect::LoadStyles(node)]
+            }
+            None => vec![],
+        }
+    }
+
+    fn scroll_styles(&mut self, delta: isize) {
+        let last = self.styles.len().saturating_sub(self.page());
+        self.styles_scroll = self.styles_scroll.saturating_add_signed(delta).min(last);
+    }
+
+    fn delete_item(&mut self) -> Vec<Effect> {
+        let Some(target) = self.target.as_ref().filter(|_| self.view == View::Application) else {
+            return self.wrong_view("dd", "Application");
+        };
+        match self.storage.get(self.cursor()).cloned() {
+            Some(StorageRow::Item(item)) => {
+                let origin = origin(&target.url).into();
+                self.notice(format!("지웠습니다: {}", item.key));
+                vec![Effect::DeleteStorage { origin, item }]
+            }
+            _ => {
+                self.error("지울 항목을 고르세요");
+                vec![]
+            }
+        }
+    }
+
     fn act_in_popup(&mut self, action: Action) -> Vec<Effect> {
         let page = self.page();
         let half = (page / 2).max(1) as isize;
@@ -590,7 +883,7 @@ impl App {
                 self.popup = None;
                 return vec![];
             }
-            Action::Show(_) | Action::NextView => {
+            Action::Show(_) | Action::NextView | Action::PrevView => {
                 self.popup = None;
                 return self.act(action);
             }
@@ -632,13 +925,8 @@ impl App {
     fn step(&mut self, delta: isize) {
         let Some(last) = self.len().checked_sub(1) else { return };
         let row = self.cursor().saturating_add_signed(delta).min(last);
-        match self.view {
-            View::Elements => self.dom.selected = self.dom.rows()[row].node,
-            view => {
-                self.cursors[view as usize] = row;
-                self.following[view as usize] = delta > 0 && row == last;
-            }
-        }
+        self.select_row(row);
+        self.following[self.view as usize] = delta > 0 && row == last;
     }
 
     fn selected_fold(&self) -> Option<(NodeId, Fold)> {
@@ -690,6 +978,18 @@ impl App {
                 Ok(item) => vec![Effect::Export { item, to: Destination::Popup }],
                 Err(_) => vec![],
             },
+            View::Sources => match self.current_item() {
+                Ok(item) => vec![Effect::Export { item, to: Destination::Popup }],
+                Err(_) => vec![],
+            },
+            View::Application => {
+                if let Some(StorageRow::Item(item)) = self.storage.get(self.cursor()) {
+                    let value = item.value.clone();
+                    self.show_output(pretty_json(&value).unwrap_or(value));
+                }
+                vec![]
+            }
+            View::Performance => vec![],
             View::Network => {
                 let Some(serial) = self.selected_request().map(|r| r.serial) else { return vec![] };
                 let pager = Pager::new(String::new(), 1);
@@ -760,7 +1060,7 @@ impl App {
             state.total = hits.len();
             if let Some(next) = next_hit(&hits, Some(self.cursor()), forward) {
                 state.current = next + 1;
-                self.cursors[self.view as usize] = hits[next];
+                self.select_row(hits[next]);
                 self.following[self.view as usize] = false;
                 self.center();
             }
@@ -801,20 +1101,34 @@ impl App {
 
     fn log_hits(&self, query: &str) -> Vec<usize> {
         let query = query.to_lowercase();
-        let matches = |text: String| text.to_lowercase().contains(&query);
-        let found: Vec<bool> = match self.view {
-            View::Console => {
-                self.console.iter().map(|e| matches(format!("{} {}", e.text, e.source))).collect()
-            }
-            _ => {
-                let row = |r: &RequestEntry| {
-                    let status = r.http_status.map(|s| s.to_string()).unwrap_or_default();
-                    format!("{} {status} {} {} {}", r.method, r.kind, r.url, readable_url(&r.url))
-                };
-                self.network.entries().iter().map(|r| matches(row(r))).collect()
-            }
+        let request = |r: &RequestEntry| {
+            let status = r.http_status.map(|s| s.to_string()).unwrap_or_default();
+            format!("{} {status} {} {} {}", r.method, r.kind, r.url, readable_url(&r.url))
         };
-        found.iter().enumerate().filter(|(_, hit)| **hit).map(|(n, _)| n).collect()
+        let visible = self.visible(self.view);
+        let rows: Vec<String> = match self.view {
+            View::Elements => vec![],
+            View::Console => {
+                let entries = visible.iter().filter_map(|n| self.console.get(*n));
+                entries.map(|e| format!("{} {}", e.text, e.source)).collect()
+            }
+            View::Network => {
+                visible.iter().filter_map(|n| self.network.entries().get(*n)).map(request).collect()
+            }
+            View::Sources => {
+                self.sources.iter().map(|r| format!("{} {}", r.url, readable_url(&r.url))).collect()
+            }
+            View::Application => {
+                let text = |row: &StorageRow| match row {
+                    StorageRow::Header(area, _) => area.name().into(),
+                    StorageRow::Item(i) => format!("{} {} {}", i.key, i.value, i.flags),
+                };
+                self.storage.iter().map(text).collect()
+            }
+            View::Performance => self.metrics.rows().iter().map(|r| r.name.into()).collect(),
+        };
+        let found = rows.iter().enumerate().filter(|(_, row)| row.to_lowercase().contains(&query));
+        found.map(|(n, _)| n).collect()
     }
 
     // --- 내보내기 ---
@@ -822,7 +1136,10 @@ impl App {
     fn selected_request(&self) -> Option<&RequestEntry> {
         match &self.popup {
             Some(Popup::Request { serial, .. }) => self.network.find(*serial),
-            _ => self.network.entries().get(self.cursors[View::Network as usize]),
+            _ => {
+                let visible = self.visible(View::Network);
+                self.network.entries().get(*visible.get(self.cursor_of(View::Network))?)
+            }
         }
     }
 
@@ -839,8 +1156,23 @@ impl App {
                 let row = self.dom.rows().get(self.cursor()).ok_or_else(nothing)?;
                 Ok(ExportItem::OuterHtml(row.node))
             }
+            (None, View::Sources) => {
+                let resource = self.sources.get(self.cursor()).ok_or_else(nothing)?.clone();
+                let mut requests = self.network.entries().iter().rev();
+                let request = requests.find(|r| r.url == resource.url && missing_body(r).is_none());
+                Ok(ExportItem::Resource { resource, request: request.map(|r| r.id.clone()) })
+            }
+            (None, View::Application) => match self.storage.get(self.cursor()) {
+                Some(StorageRow::Item(item)) => Ok(ExportItem::Text(item.value.clone())),
+                _ => Err(nothing()),
+            },
+            (None, View::Performance) => {
+                let rows = self.metrics.rows();
+                let row = rows.get(self.cursor()).ok_or_else(nothing)?;
+                Ok(ExportItem::Text(format!("{}: {}", row.name, row.value)))
+            }
             (None, View::Console) => {
-                let entry = self.console.get(self.cursor()).ok_or_else(nothing)?;
+                let entry = self.selected_log().ok_or_else(nothing)?;
                 let text = entry.text.clone();
                 Ok(match &entry.object_id {
                     Some(id) => ExportItem::RemoteJson { object_id: id.clone(), fallback: text },
@@ -883,11 +1215,10 @@ impl App {
     fn after_push(&mut self, view: View, follow: bool, dropped: bool) {
         let v = view as usize;
         if dropped {
-            self.cursors[v] = self.cursors[v].saturating_sub(1);
             self.offsets[v] = self.offsets[v].saturating_sub(1);
         }
-        if follow {
-            self.cursors[v] = self.len_of(view).saturating_sub(1);
+        if follow && let Some(last) = self.last_visible(view) {
+            self.cursors[v] = self.first_id(view) + last;
         }
     }
 
@@ -907,9 +1238,17 @@ impl App {
                     self.searches[View::Elements as usize] = None;
                     self.search_is_stale = true;
                     self.highlighted = None;
+                    self.styles.clear();
+                    self.styled = None;
                     return vec![Effect::LoadDocument];
                 }
-                DomChange::StaleAttributes(ids) => return vec![Effect::RefreshAttributes(ids)],
+                DomChange::StaleAttributes(ids) => {
+                    if self.styled.is_some_and(|node| ids.contains(&node)) {
+                        self.styled = None;
+                    }
+                    return vec![Effect::RefreshAttributes(ids)];
+                }
+                DomChange::Updated if params["nodeId"].as_i64() == self.styled => self.styled = None,
                 DomChange::None | DomChange::Updated => {}
             },
             "Network" => {
@@ -922,7 +1261,25 @@ impl App {
                     return self.refresh_request();
                 }
             }
+            "CSS" => match method.as_str() {
+                "CSS.styleSheetAdded" => {
+                    let header = &params["header"];
+                    if let (Some(id), Some(url)) =
+                        (header["styleSheetId"].as_str(), header["sourceURL"].as_str())
+                    {
+                        self.sheets.insert(id.into(), url.into());
+                    }
+                }
+                "CSS.styleSheetRemoved" => {
+                    self.sheets.remove(params["styleSheetId"].as_str().unwrap_or_default());
+                    self.styled = None;
+                }
+                "CSS.styleSheetChanged" | "CSS.mediaQueryResultChanged" => self.styled = None,
+                _ => {}
+            },
             "Page" => {
+                self.sources_stale |=
+                    matches!(method.as_str(), "Page.loadEventFired" | "Page.frameNavigated");
                 let url = match method.as_str() {
                     "Page.frameNavigated" if params["frame"]["parentId"].is_null() => &params["frame"]["url"],
                     "Page.navigatedWithinDocument" if main_frame(&params["frameId"]) => &params["url"],
@@ -951,7 +1308,8 @@ impl App {
                     if target.title.is_empty() { readable_url(&target.url) } else { target.title.clone() };
                 self.notice(format!("연결했습니다: {name}  (?로 도움말)"));
                 self.target = Some(target);
-                return vec![Effect::LoadDocument];
+                let start = self.start_url.take().map(Effect::Navigate);
+                return [Effect::LoadDocument].into_iter().chain(start).collect();
             }
             Outcome::AttachFailed(error) => self.error(format!("{error}. :tabs로 다시 고르세요")),
             Outcome::Document(Ok(document)) => {
@@ -981,6 +1339,52 @@ impl App {
                     }
                 }
             }
+            Outcome::Styles { node, matched, box_model } => {
+                self.styles_pending = false;
+                if Some(node) == self.dom.element_for(self.dom.selected) {
+                    self.styles = style_lines(&matched, &box_model, &self.sheets, true);
+                    self.styles_scroll = 0;
+                    if std::mem::take(&mut self.styles_popup) {
+                        let all = style_lines(&matched, &box_model, &self.sheets, false);
+                        let lines: Vec<_> = all.iter().map(|l| l.text.as_str()).collect();
+                        self.show_output(lines.join("\n"));
+                    }
+                }
+            }
+            Outcome::Sources(result) => {
+                self.panel_pending = false;
+                match result {
+                    Ok(sources) => {
+                        let v = View::Sources as usize;
+                        let url = self.sources.get(self.cursors[v]).map(|r| r.url.clone());
+                        self.sources = sources;
+                        let at = self.sources.iter().position(|r| Some(&r.url) == url.as_ref());
+                        self.cursors[v] = at.unwrap_or(0);
+                    }
+                    Err(error) => self.error(error),
+                }
+            }
+            Outcome::Storage(rows) => {
+                self.panel_pending = false;
+                let v = View::Application as usize;
+                let same = |a: &StorageRow, b: &StorageRow| match (a, b) {
+                    (StorageRow::Header(a, _), StorageRow::Header(b, _)) => a == b,
+                    (StorageRow::Item(a), StorageRow::Item(b)) => {
+                        (a.area, &a.key, &a.scope) == (b.area, &b.key, &b.scope)
+                    }
+                    _ => false,
+                };
+                if let Some(old) = self.storage.get(self.cursors[v])
+                    && let Some(at) = rows.iter().position(|r| same(r, old))
+                {
+                    self.cursors[v] = at;
+                }
+                self.storage = rows;
+            }
+            Outcome::Metrics { metrics, vitals } => {
+                self.panel_pending = false;
+                self.metrics.push(&metrics, vitals);
+            }
             Outcome::Evaluated(result) => {
                 if std::mem::take(&mut self.running) {
                     self.push_console(result.unwrap_or_else(|error| ConsoleEntry::new(Level::Error, error)));
@@ -1002,6 +1406,10 @@ impl App {
             }
             Outcome::Exported(Ok(Exported::Wrote { path, bytes })) => {
                 self.notice(format!("{}에 {bytes}바이트를 썼습니다", path.display()));
+            }
+            Outcome::Exported(Ok(Exported::Output(text))) if self.view == View::Sources => {
+                let width = self.size.0.into();
+                self.popup = Some(Popup::Output { pager: Pager::new(text, width).numbered(width) });
             }
             Outcome::Exported(Ok(Exported::Output(text))) => self.show_output(text),
             Outcome::Piped(result) => {

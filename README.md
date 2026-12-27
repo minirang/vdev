@@ -1,13 +1,14 @@
 # vdev
 
-터미널에서 Vim 키로 쓰는 Chromium DevTools입니다. DOM, 콘솔, 네트워크를 마우스 없이 다루고, 로컬 셸의 출력을 페이지의 JS에 바로 넣을 수 있습니다.
+터미널에서 Vim 키로 쓰는 Chromium DevTools입니다. 페이지의 DOM과 스타일, 콘솔, 네트워크, 소스, 저장소, 성능을 마우스 없이 다루고, 로컬 셸의 출력을 페이지의 JS에 바로 넣을 수 있습니다.
 
 ```
- 1 Elements  2 Console  3 Network                       http://localhost:3000/
-  ▾ <body>
-    ▾ <main id="app">
->       <button class="buy">사기</button>
- NORMAL                                                              /buy  2/5
+ 1 Elements  2 Con  3 Net  4 Sou  5 App  6 Per            http://localhost:3000/
+  ▾ <body>                                   │ 240 × 48
+    ▾ <main id="app">                        │   padding: 8 16 8 16
+>       <button class="buy">사기</button>    │ .buy {                 app.css:12
+      ▸ <footer>                             │   color: white;
+ NORMAL                                                               /buy  2/5
 ```
 
 ## 설치와 실행
@@ -38,25 +39,30 @@ vdev
 
 | 어디서나 | |
 |---|---|
-| `1` `2` `3`, `Tab` | 뷰 전환 |
+| `1` ~ `6`, `Tab` `Shift-Tab` | 탭 전환 |
 | `j` `k`, `gg` `G`, `Ctrl-d` `Ctrl-u` | 이동 |
 | `/`, `n` `N` | 검색. Elements에서는 텍스트, CSS 선택자, XPath를 모두 받고, 상세 화면 안에서도 동작 |
 | `yy` | 복사 (HTML, 로그나 객체의 JSON, 응답 본문) |
 | `Enter` | 펼치기, 로그 전체 보기, 요청 상세 |
-| `Esc`, `q` | 닫기, 종료 |
+| `r`, `R` | 새로고침, 캐시 없이 새로고침 |
+| `Esc`, `q` | 닫기. 목록에서 `q`를 두 번 누르면 종료 |
 | `?` | 도움말 |
 
 | 뷰별 | |
 |---|---|
-| Elements | `h` `l` 접기와 펼치기, `ys` CSS 선택자 복사 |
-| Console | `i` JS 입력, 입력 중 `↑` `↓` 이전 입력, `Ctrl-c` 실행 취소 |
-| Network | `yc` curl 명령으로 복사. 지금 쓰는 셸의 따옴표 규칙을 따르므로 다른 셸(특히 `cmd`)에는 붙여넣지 마세요 |
+| Elements | `h` `l` 접기와 펼치기, `ys` CSS 선택자 복사, `J` `K` Styles 패널 스크롤, `s` 스타일 크게 보기 |
+| Console | `i` JS 입력(어느 탭에서나), `f` `F` 수준 필터, 입력 중 `↑` `↓` 이전 입력, `Ctrl-c` 실행 취소 |
+| Network | `f` `F` 종류 필터, `yc` curl 명령으로 복사. 지금 쓰는 셸의 따옴표 규칙을 따르므로 다른 셸(특히 `cmd`)에는 붙여넣지 마세요 |
+| Sources | `Enter` 파일 내용 보기 |
+| Application | 로컬·세션 스토리지와 쿠키. `Enter` 값 보기, `dd` 지우기 |
+| Performance | Core Web Vitals, CPU, JS 힙. 1초마다 갱신 |
 
 | 명령 | |
 |---|---|
 | `:w 파일`, `:w! 파일` | 선택한 항목을 저장. `!`를 붙이면 덮어씀 |
 | `:!명령` | 선택한 항목을 로컬 명령의 표준 입력으로 넘김. 예: `:!jq .items` |
-| `:tabs` | 다른 탭에 연결 |
+| `:goto 주소` | 페이지 이동 |
+| `:tabs` | 다른 브라우저 탭에 연결 |
 | `:clear` | 현재 로그 지우기 |
 | `:q` | 종료 |
 
@@ -82,6 +88,7 @@ document.title = sh`git branch --show-current`
 
 ## 알아 둘 점
 
+- Styles 패널은 터미널 폭이 100칸 이상일 때, Network 워터폴은 110칸 이상일 때 나옵니다.
 - `:w`는 이미지 같은 바이너리 본문을 원본 그대로 저장합니다. EUC-KR처럼 UTF-8이 아닌 텍스트는 Chrome이 디코딩해서 넘기므로 UTF-8로 저장됩니다.
 - 로그와 요청은 각각 최근 5,000개만 보관합니다.
 - 붙여넣은 직후 0.5초 안에 누른 Enter는 실행으로 치지 않습니다. 한 번 더 누르면 됩니다.

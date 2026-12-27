@@ -9,7 +9,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use vdev::app::console::Level;
 use vdev::app::network::to_curl;
+use vdev::app::panels::StorageRow;
 use vdev::app::popup::Popup;
+use vdev::app::styles::StyleKind;
 use vdev::app::{App, Destination, Effect, ExportItem, Msg};
 use vdev::cdp::browser::Target;
 use vdev::cdp::client::Client;
@@ -432,4 +434,86 @@ fn system_clipboard_keeps_text() {
     let copied = clipboard.get_text();
     copy(before).unwrap();
     assert_eq!(copied.unwrap().replace("\r\n", "\n"), "한글 \"q\"\n둘째 줄");
+}
+
+#[tokio::test]
+async fn shows_styles_that_change() {
+    let css = b".b { color: green; margin: 1px 2px }".to_vec();
+    let html = "<link rel=stylesheet href=/app.css><div class=b style='color:red'>x</div>";
+    let (mut s, _) = Session::serve(html, vec![("/app.css", "text/css", css)]).await;
+    s.keys("/.b<CR>");
+    s.until("hit", |app| app.search().is_some()).await;
+    s.update(Msg::Resize(120, 40));
+    let has =
+        |app: &App, kind, text: &str| app.styles.iter().any(|l| l.kind == kind && l.text.trim() == text);
+    s.until("styles", |app| has(app, StyleKind::Property, "color: red;")).await;
+    assert!(
+        has(&s.app, StyleKind::Overridden, "color: green;")
+            && has(&s.app, StyleKind::Property, "margin: 1px 2px;")
+    );
+    assert!(s.app.styles.iter().any(|l| l.source == "app.css:1"), "{:?}", s.app.styles);
+    s.js("document.querySelector('.b').style.color = ''; 0").await.unwrap();
+    s.keys("1");
+    s.until("new styles", |app| has(app, StyleKind::Property, "color: green;")).await;
+}
+
+#[tokio::test]
+async fn shows_and_deletes_storage() {
+    let html = "<script>localStorage.a = '1'; localStorage.b = '2'; sessionStorage.s = '3'; document.cookie = 'c=4'</script>";
+    let mut s = Session::open(html).await;
+    let names = |app: &App| -> Vec<String> {
+        let items =
+            app.storage.iter().filter_map(|r| if let StorageRow::Item(i) = r { Some(&i.key) } else { None });
+        items.cloned().collect()
+    };
+    s.keys("5");
+    s.until("storage", |app| ["a", "b", "s", "c"].iter().all(|k| names(app).contains(&k.to_string()))).await;
+    for key in ["a", "c"] {
+        let at = s.app.storage.iter().position(|r| matches!(r, StorageRow::Item(i) if i.key == key)).unwrap();
+        s.keys("gg");
+        s.keys(&"j".repeat(at));
+        s.keys("dd");
+        s.until("delete", |app| !names(app).contains(&key.to_string())).await;
+    }
+    assert_eq!(s.js("localStorage.length + document.cookie").await.unwrap(), "1");
+}
+
+#[tokio::test]
+async fn shows_source_files() {
+    let (mut s, _) = Session::serve(
+        "<script src=/a.js></script>",
+        vec![("/a.js", "text/javascript", "// 한글\nlet a".into())],
+    )
+    .await;
+    s.keys("4");
+    s.until("sources", |app| app.sources.iter().any(|r| r.url.ends_with("/a.js"))).await;
+    s.keys("/a.js<CR><CR>");
+    s.until("content", |app| {
+        output(app).is_some_and(|o| o.contains("1 │ // 한글") && o.contains("2 │ let a"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn measures_the_page() {
+    let mut s = Session::open("<h1>안녕</h1>").await;
+    s.keys("6");
+    let value = |app: &App, name: &str| {
+        app.metrics.rows().into_iter().find(|r| r.name.starts_with(name)).map(|r| r.value)
+    };
+    s.until("metrics", |app| value(app, "Load").is_some_and(|v| v.ends_with("ms"))).await;
+    s.update(Msg::Tick);
+    s.until("cpu", |app| value(app, "CPU").is_some_and(|v| v.ends_with('%'))).await;
+}
+
+#[tokio::test]
+async fn reloads_and_navigates() {
+    let (mut s, port) = Session::serve("<p>one</p>", vec![("/two", "text/html", b"<p>two</p>".into())]).await;
+    s.js("window.mark = 1").await.unwrap();
+    s.keys("r");
+    while s.js("typeof window.mark").await != Ok("undefined".into()) {}
+    s.keys(&format!(":goto 127.0.0.1:{port}/two<CR>1"));
+    s.until("second page", |app| app.dom.rows().iter().any(|r| r.label == "<p>two</p>")).await;
+    s.keys(":goto 127.0.0.1:1<CR>");
+    s.until("failure", |app| app.status_is_error).await;
 }

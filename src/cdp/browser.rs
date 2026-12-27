@@ -54,13 +54,10 @@ pub async fn new_tab(port: u16, url: &str) -> anyhow::Result<Target> {
     target.with_context(|| not_devtools(port))
 }
 
-/// 이미 떠 있는 브라우저가 있으면 새로 띄우지 않고, `url`이 있을 때만 새 탭을 열어 돌려준다.
-pub async fn launch(port: u16, url: Option<&str>) -> anyhow::Result<Option<Target>> {
+/// 브라우저가 떠 있지 않으면 띄운다. `blank`면 빈 탭을 준비해 돌려준다.
+pub async fn launch(port: u16, blank: bool) -> anyhow::Result<Option<Target>> {
     if is_ready(port).await {
-        return match url {
-            Some(url) => new_tab(port, url).await.map(Some),
-            None => Ok(None),
-        };
+        return if blank { new_tab(port, "about:blank").await.map(Some) } else { Ok(None) };
     }
 
     let program = find_browser().context("Chrome, Edge, Chromium을 찾을 수 없습니다")?;
@@ -74,7 +71,7 @@ pub async fn launch(port: u16, url: Option<&str>) -> anyhow::Result<Option<Targe
     cmd.arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile.display()))
         .args(["--no-first-run", "--no-default-browser-check"])
-        .arg(normalize_url(url.unwrap_or("about:blank")))
+        .arg("about:blank")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -88,7 +85,8 @@ pub async fn launch(port: u16, url: Option<&str>) -> anyhow::Result<Option<Targe
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(15) {
         if is_ready(port).await {
-            return Ok(None);
+            let targets = list_targets(port).await?;
+            return Ok(targets.into_iter().find(|t| blank && t.url == "about:blank"));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -127,7 +125,7 @@ pub fn find_browser() -> Option<PathBuf> {
         .find_map(find_program)
 }
 
-fn normalize_url(url: &str) -> String {
+pub fn normalize_url(url: &str) -> String {
     let has_scheme = url.contains("://") || ["about:", "data:"].iter().any(|s| url.starts_with(s));
     if has_scheme { url.into() } else { format!("http://{url}") }
 }

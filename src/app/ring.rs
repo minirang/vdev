@@ -3,47 +3,57 @@ use std::collections::VecDeque;
 pub const MAX_ENTRIES: usize = 5000;
 
 /// 최근 `MAX_ENTRIES`개만 보관한다.
-pub struct Ring<T>(VecDeque<T>);
+pub struct Ring<T> {
+    items: VecDeque<T>,
+    dropped: usize,
+}
 
 impl<T> Default for Ring<T> {
     fn default() -> Self {
-        Ring(VecDeque::new())
+        Ring { items: VecDeque::new(), dropped: 0 }
     }
 }
 
 impl<T> Ring<T> {
     /// 자리를 만들려고 가장 오래된 항목을 버렸으면 `true`.
     pub fn push(&mut self, value: T) -> bool {
-        let full = self.0.len() == MAX_ENTRIES;
+        let full = self.items.len() == MAX_ENTRIES;
         if full {
-            self.0.pop_front();
+            self.items.pop_front();
+            self.dropped += 1;
         }
-        self.0.push_back(value);
+        self.items.push_back(value);
         full
     }
 
+    /// 지금까지 버린 항목 수. `first_id() + 위치`는 항목이 버려져도 바뀌지 않는 번호다.
+    pub fn first_id(&self) -> usize {
+        self.dropped
+    }
+
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.items.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.items.is_empty()
     }
 
     pub fn get(&self, index: usize) -> Option<&T> {
-        self.0.get(index)
+        self.items.get(index)
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &T> + ExactSizeIterator {
-        self.0.iter()
+        self.items.iter()
     }
 
     pub fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
-        self.0.iter_mut()
+        self.items.iter_mut()
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.dropped += self.items.len();
+        self.items.clear();
     }
 }
 

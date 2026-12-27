@@ -5,6 +5,25 @@ pub enum View {
     Elements,
     Console,
     Network,
+    Sources,
+    Application,
+    Performance,
+}
+
+impl View {
+    pub const ALL: [View; 6] =
+        [View::Elements, View::Console, View::Network, View::Sources, View::Application, View::Performance];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            View::Elements => "Elements",
+            View::Console => "Console",
+            View::Network => "Network",
+            View::Sources => "Sources",
+            View::Application => "Application",
+            View::Performance => "Performance",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -12,6 +31,15 @@ pub enum Action {
     Quit,
     Show(View),
     NextView,
+    PrevView,
+    NextFilter,
+    PrevFilter,
+    Reload,
+    HardReload,
+    Styles,
+    PaneDown,
+    PaneUp,
+    Delete,
     Down,
     Up,
     Top,
@@ -49,6 +77,7 @@ impl Keys {
         let pending = self.pending.take();
         let c = match key.code {
             KeyCode::Char(c) => from_hangul(c, key.modifiers.contains(KeyModifiers::SHIFT)),
+            KeyCode::BackTab => return Some(Action::PrevView),
             KeyCode::Tab => return Some(Action::NextView),
             KeyCode::Enter => return Some(Action::Open),
             KeyCode::Esc => return Some(Action::Escape),
@@ -78,14 +107,25 @@ impl Keys {
             (Some('y'), 'y') => Some(Action::Yank),
             (Some('y'), 's') => Some(Action::YankSelector),
             (Some('y'), 'c') => Some(Action::YankCurl),
+            (Some('d'), 'd') => Some(Action::Delete),
             (Some(_), _) => None,
-            (None, 'g' | 'y') => {
+            (None, 'g' | 'y' | 'd') => {
                 self.pending = Some(c);
                 None
             }
             (None, '1') => Some(Action::Show(View::Elements)),
             (None, '2') => Some(Action::Show(View::Console)),
             (None, '3') => Some(Action::Show(View::Network)),
+            (None, '4') => Some(Action::Show(View::Sources)),
+            (None, '5') => Some(Action::Show(View::Application)),
+            (None, '6') => Some(Action::Show(View::Performance)),
+            (None, 'f') => Some(Action::NextFilter),
+            (None, 'F') => Some(Action::PrevFilter),
+            (None, 'r') => Some(Action::Reload),
+            (None, 'R') => Some(Action::HardReload),
+            (None, 's') => Some(Action::Styles),
+            (None, 'J') => Some(Action::PaneDown),
+            (None, 'K') => Some(Action::PaneUp),
             (None, 'j') => Some(Action::Down),
             (None, 'k') => Some(Action::Up),
             (None, 'h') => Some(Action::Left),
@@ -151,6 +191,9 @@ mod tests {
             (':', Command),
             ('i', Insert),
             ('q', Quit),
+            ('6', Show(View::Performance)),
+            ('f', NextFilter),
+            ('R', HardReload),
         ] {
             assert_eq!(feed(&key.to_string()), [Some(want)], "{key}");
         }
@@ -178,6 +221,7 @@ mod tests {
             feed("ggyyysyc"),
             [None, Some(Top), None, Some(Yank), None, Some(YankSelector), None, Some(YankCurl)]
         );
+        assert_eq!(feed("ddy"), [None, Some(Delete), None]);
         assert_eq!(feed("gxj"), [None, None, Some(Down)]);
         let mut keys = Keys::default();
         keys.feed(KeyEvent::from(KeyCode::Char('y')));

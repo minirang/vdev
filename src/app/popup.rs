@@ -40,18 +40,37 @@ pub struct Pager {
     pub search: Option<SearchState>,
     /// 검색으로 찾은 줄.
     pub hit: Option<usize>,
+    /// 소스 코드처럼 줄 번호를 붙인다.
+    numbered: bool,
 }
 
 impl Pager {
     pub fn new(text: String, width: usize) -> Pager {
-        let mut pager = Pager { text, lines: Vec::new(), scroll: 0, search: None, hit: None };
+        let mut pager =
+            Pager { text, lines: Vec::new(), scroll: 0, search: None, hit: None, numbered: false };
         pager.layout(width);
         pager
     }
 
+    pub fn numbered(mut self, width: usize) -> Pager {
+        self.numbered = true;
+        self.layout(width);
+        self
+    }
+
     pub fn layout(&mut self, width: usize) {
         let shown = &self.text[..self.text.floor_char_boundary(MAX_TEXT)];
-        self.lines = wrap(shown, width);
+        self.lines = if self.numbered {
+            let digits = (shown.split('\n').count().ilog10() + 1).max(3) as usize;
+            let number = |(n, line): (usize, &str)| {
+                let parts = wrap(line, width.saturating_sub(digits + 3).max(1)).into_iter().enumerate();
+                let gutter = move |i| if i == 0 { (n + 1).to_string() } else { String::new() };
+                parts.map(move |(i, part)| format!("{:>digits$} │ {part}", gutter(i))).collect::<Vec<_>>()
+            };
+            shown.split('\n').enumerate().flat_map(number).collect()
+        } else {
+            wrap(shown, width)
+        };
         if shown.len() < self.text.len() {
             self.lines.push("… 나머지는 생략했습니다. :w 파일로 전체를 저장할 수 있습니다".into());
         }

@@ -118,6 +118,12 @@ pub fn readable_url(url: &str) -> String {
     out + rest
 }
 
+/// `scheme://host:port` 부분. 그런 형태가 아니면 빈 문자열.
+pub fn origin(url: &str) -> &str {
+    let Some(host) = url.find("://").map(|n| n + 3) else { return "" };
+    &url[..url[host..].find(['/', '?', '#']).map_or(url.len(), |n| host + n)]
+}
+
 pub fn human_size(bytes: u64) -> String {
     match bytes {
         0..1000 => format!("{bytes} B"),

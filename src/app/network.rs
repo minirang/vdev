@@ -38,7 +38,22 @@ pub struct RequestEntry {
     has_extra_response: bool,
 }
 
+/// Network 탭의 종류 필터. 첫 번째는 전체다.
+pub const FILTERS: [&str; 7] = ["전체", "Fetch/XHR", "문서", "CSS", "JS", "이미지", "기타"];
+
 impl RequestEntry {
+    pub fn matches(&self, filter: usize) -> bool {
+        let group = match self.kind.as_str() {
+            "Fetch" | "XHR" => 1,
+            "Document" => 2,
+            "Stylesheet" => 3,
+            "Script" => 4,
+            "Image" => 5,
+            _ => 6,
+        };
+        filter == 0 || filter == group
+    }
+
     pub fn millis(&self) -> Option<u64> {
         self.finished.map(|end| ((end - self.started) * 1000.0).round().max(0.0) as u64)
     }

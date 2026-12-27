@@ -20,7 +20,19 @@ pub struct ConsoleEntry {
     pub source: String,
 }
 
+/// Console 탭의 수준 필터. 첫 번째는 전체다.
+pub const FILTERS: [&str; 4] = ["전체", "오류", "경고", "로그"];
+
 impl ConsoleEntry {
+    pub fn matches(&self, filter: usize) -> bool {
+        match filter {
+            0 => true,
+            1 => self.level == Level::Error,
+            2 => self.level == Level::Warn,
+            _ => matches!(self.level, Level::Log | Level::Info | Level::Debug),
+        }
+    }
+
     pub fn new(level: Level, text: impl Into<String>) -> ConsoleEntry {
         ConsoleEntry { level, text: text.into(), object_id: None, source: String::new() }
     }

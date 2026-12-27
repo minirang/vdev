@@ -144,7 +144,7 @@ async fn drives_a_page_from_the_keyboard() {
     tui.keys("\x1b");
     tui.until("normal", |s| s.contains("NORMAL"));
     tui.keys("3");
-    tui.until("network", |s| s.contains("localhost") && !s.contains("‹ 5"));
+    tui.until("the first request", |s| s.contains("200  GET     Document"));
 
     tui.submit(":q");
     assert!(tui.exit().success());
@@ -198,7 +198,7 @@ async fn quitting_stops_running_commands() {
     let (_chrome, mut tui) = open("").await;
     tui.submit(&format!(":!{}; {sleep}; {}", creates(&started), creates(&finished)));
     tui.until("start", |_| started.exists());
-    tui.keys("q");
+    tui.keys("qq");
     assert!(tui.exit().success());
     std::thread::sleep(Duration::from_secs(4));
     assert!(!finished.exists());

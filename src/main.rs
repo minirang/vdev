@@ -9,7 +9,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use vdev::app::{App, Effect, Msg, Outcome};
-use vdev::cdp::browser::{launch, list_targets};
+use vdev::cdp::browser::{launch, list_targets, normalize_url};
 use vdev::effects::{Runner, system_clipboard};
 use vdev::input::burst::Burst;
 use vdev::shell::run::Shell;
@@ -50,7 +50,7 @@ fn main() -> ExitCode {
 async fn run(args: Args) -> anyhow::Result<()> {
     let shell = Shell::detect(args.shell.as_deref())?;
     let opened = match &args.launch {
-        Some(url) => launch(args.port, url.as_deref()).await?,
+        Some(url) => launch(args.port, url.is_some()).await?,
         None => None,
     };
     let mut targets = list_targets(args.port).await?;
@@ -58,6 +58,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let (tx, messages) = unbounded_channel();
     let runner = Runner::new(args.port, shell, system_clipboard(), tx.clone());
     let mut app = App::new();
+    app.start_url = args.launch.flatten().map(|url| normalize_url(&url));
     let mut effects = Vec::new();
     match opened {
         Some(target) => effects = app.attach(target),
@@ -69,6 +70,13 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     let mut terminal = ratatui::try_init()?;
     set_bracketed_paste(true);
+    let ticker = tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        while ticker.send(Msg::Tick).is_ok() {
+            interval.tick().await;
+        }
+    });
     std::thread::spawn(move || read_input(tx));
     let result = event_loop(&mut terminal, app, runner, effects, messages).await;
     set_bracketed_paste(false);

@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
 
+use super::panels::Area;
 use super::*;
 
 fn target(id: &str) -> Target {
@@ -397,7 +398,11 @@ fn runs_commands() {
     );
     assert_eq!(keys(&mut app, ":tabs<CR>"), [Effect::ListTabs]);
     assert_eq!(keys(&mut app, ":q<CR>"), [Effect::Quit]);
+    assert_eq!(keys(&mut app, "q"), []);
+    assert!(app.status.contains("한 번 더"));
+    assert_eq!(keys(&mut app, "jq").len(), 1, "only the highlight moves");
     assert_eq!(keys(&mut app, "q"), [Effect::Quit]);
+    keys(&mut app, "k");
     for (command, hint) in [(":w<CR>", "파일"), (":!<CR>", "명령"), (":nope x<CR>", "nope")] {
         assert_eq!(keys(&mut app, command), []);
         assert!(app.status.contains(hint) && app.status_is_error, "{command} {}", app.status);
@@ -438,7 +443,7 @@ fn names_the_shell_of_a_copied_curl() {
 fn a_paste_in_normal_mode_does_not_quit() {
     let mut app = app();
     assert_eq!(press(&mut app, "q", true), []);
-    assert_eq!(press(&mut app, "q", false), [Effect::Quit]);
+    assert_eq!(press(&mut app, "qq", false), [Effect::Quit]);
 }
 
 #[test]
@@ -478,9 +483,9 @@ fn far_jumps_are_centered() {
         log(&mut app, &format!("n{n}."));
     }
     keys(&mut app, "/n50.<CR>");
-    assert_eq!((app.cursor(), app.offset()), (50, 39));
+    assert_eq!((app.cursor(), app.offset()), (50, 40));
     keys(&mut app, "/n52.<CR>");
-    assert_eq!((app.cursor(), app.offset()), (52, 39), "no scrolling when it is already visible");
+    assert_eq!((app.cursor(), app.offset()), (52, 40), "no scrolling when it is already visible");
 }
 
 // --- 입력 기록과 실행 ---
@@ -557,10 +562,9 @@ fn needs_a_tab_to_evaluate() {
 #[test]
 fn ignores_blank_input_and_other_views() {
     let mut app = app();
-    assert_eq!(keys(&mut app, "i"), []);
-    assert_eq!(app.mode, Mode::Normal);
-    assert!(app.status.contains("Console"));
-    keys(&mut app, "2");
+    keys(&mut app, "i");
+    assert_eq!((app.view, app.mode), (View::Console, Mode::Insert), "i works from any view");
+    keys(&mut app, "<Esc>");
     assert_eq!(keys(&mut app, "i  <CR>"), []);
     assert!(app.console.is_empty());
 }
@@ -640,15 +644,15 @@ fn scrolls_naturally() {
     for n in 0..100 {
         log(&mut app, &n.to_string());
     }
-    assert_eq!((app.cursor(), app.offset()), (99, 78));
+    assert_eq!((app.cursor(), app.offset()), (99, 79));
     keys(&mut app, "k");
-    assert_eq!((app.cursor(), app.offset()), (98, 78), "moving inside the screen does not scroll");
+    assert_eq!((app.cursor(), app.offset()), (98, 79), "moving inside the screen does not scroll");
     keys(&mut app, "<C-u><C-u>");
-    assert_eq!((app.cursor(), app.offset()), (76, 76));
+    assert_eq!((app.cursor(), app.offset()), (78, 78));
     keys(&mut app, "<C-d>");
-    assert_eq!((app.cursor(), app.offset()), (87, 76));
+    assert_eq!((app.cursor(), app.offset()), (88, 78));
     app.update(Msg::Resize(80, 7));
-    assert_eq!((app.cursor(), app.offset()), (87, 83));
+    assert_eq!((app.cursor(), app.offset()), (88, 84));
 }
 
 #[test]
@@ -668,14 +672,174 @@ fn scrolls_popups() {
 #[test]
 fn empty_views_are_safe() {
     let mut app = App::new();
-    for view in "123".chars() {
+    for view in "123456".chars() {
         for (width, height) in [(80, 24), (0, 0), (1, 1)] {
             app.update(Msg::Resize(width, height));
-            let all = "jkhlgG<C-d><C-u>nN<CR>yyysyc<Esc>gg<Tab>/x<CR>n:w a<CR>:!x<CR><Up><Down>";
+            let all = "ddfFsJKjkhlgG<C-d><C-u>nN<CR>yyysyc<Esc>gg<Tab>/x<CR>n:w a<CR>:!x<CR><Up><Down>";
             keys(&mut app, &format!("{view}{all}"));
         }
     }
     done(&mut app, Outcome::Document(Ok(json!({}))));
     done(&mut app, Outcome::Hits { query: "x".into(), result: Ok(vec![1]) });
     assert_eq!(app.cursor(), 0);
+}
+
+// --- DevTools 패널 ---
+
+#[test]
+fn filters_keep_the_selection_on_the_same_item() {
+    let mut app = app();
+    keys(&mut app, "2");
+    for (kind, message) in [("log", "a"), ("error", "b"), ("log", "c"), ("error", "d")] {
+        let args = json!([{ "type": "string", "value": message }]);
+        event(&mut app, "Runtime.consoleAPICalled", json!({ "type": kind, "args": args }));
+    }
+    let text = |app: &App| app.selected_log().unwrap().text.clone();
+    keys(&mut app, "f");
+    assert_eq!((app.visible(View::Console), text(&app)), (vec![1, 3], "d".into()));
+    keys(&mut app, "k");
+    log(&mut app, "hidden");
+    assert_eq!(text(&app), "b");
+    assert_eq!(keys(&mut app, "yy"), export(ExportItem::Text("b".into())));
+    for n in 0..5000 {
+        log(&mut app, &n.to_string());
+    }
+    assert_eq!((app.cursor(), app.visible(View::Console).len()), (0, 0));
+    keys(&mut app, "i1<CR>");
+    assert_eq!(app.console_filter, 0, "results must not be hidden by a filter");
+
+    keys(&mut app, "<Esc>3");
+    request(&mut app, "1", "http://a/");
+    keys(&mut app, "ff");
+    assert!(app.visible(View::Network).is_empty());
+    assert_eq!(keys(&mut app, "yy<CR>"), []);
+    keys(&mut app, "FF");
+    assert_eq!(app.visible(View::Network), [0]);
+}
+
+#[test]
+fn loads_styles_once_per_element_when_wide() {
+    let mut app = app();
+    assert_eq!(app.update(Msg::Resize(120, 24)), [Effect::LoadStyles(1)]);
+    assert_eq!(keys(&mut app, "jjj"), [Effect::Highlight(2), Effect::Highlight(4)], "waits for the answer");
+    let styles = |node| Outcome::Styles {
+        node,
+        matched: json!({}),
+        box_model: json!({ "model": { "width": 7, "height": 8 } }),
+    };
+    assert_eq!(done(&mut app, styles(1)), [Effect::LoadStyles(4)]);
+    assert!(app.styles.is_empty(), "the answer was for another element");
+    assert_eq!(done(&mut app, styles(4)), []);
+    assert_eq!(app.styles[0].text, "7 × 8");
+    let changed = json!({ "nodeId": 4, "name": "class", "value": "x" });
+    assert_eq!(event(&mut app, "DOM.attributeModified", changed), [Effect::LoadStyles(4)]);
+}
+
+#[test]
+fn opens_styles_on_narrow_screens() {
+    let mut app = app();
+    assert_eq!(keys(&mut app, "s"), [Effect::LoadStyles(1)]);
+    done(
+        &mut app,
+        Outcome::Styles {
+            node: 1,
+            matched: json!({}),
+            box_model: json!({ "model": { "width": 7, "height": 8 } }),
+        },
+    );
+    assert_eq!(pager(&app).lines, ["7 × 8"]);
+}
+
+#[test]
+fn refreshes_the_visible_panel_only() {
+    let mut app = app();
+    assert_eq!(app.update(Msg::Tick), []);
+    let load = Effect::LoadStorage { origin: "http://a".into() };
+    assert_eq!(keys(&mut app, "5"), [Effect::HideHighlight, load]);
+    assert_eq!(app.update(Msg::Tick), [], "the last request is still running");
+    done(&mut app, Outcome::Storage(vec![]));
+    assert_eq!(app.update(Msg::Tick).len(), 1);
+    done(&mut app, Outcome::Storage(vec![]));
+    keys(&mut app, "d");
+    assert_eq!(app.update(Msg::Tick), [], "the list must not move while choosing an item");
+    keys(&mut app, "<Esc>");
+    assert_eq!(keys(&mut app, "6"), [Effect::LoadMetrics]);
+    done(&mut app, Outcome::Metrics { metrics: json!({}), vitals: Value::Null });
+    assert_eq!(keys(&mut app, "4"), [Effect::LoadSources]);
+    done(&mut app, Outcome::Sources(Ok(vec![])));
+    assert_eq!(app.update(Msg::Tick), []);
+    event(&mut app, "Page.loadEventFired", json!({}));
+    assert_eq!(app.update(Msg::Tick), [Effect::LoadSources]);
+}
+
+fn stored(key: &str) -> StorageItem {
+    StorageItem {
+        area: Area::Local,
+        key: key.into(),
+        value: r#"{"a":1}"#.into(),
+        scope: None,
+        flags: String::new(),
+    }
+}
+
+#[test]
+fn manages_storage() {
+    let mut app = app();
+    keys(&mut app, "5");
+    let rows = |names: &[&str]| {
+        let items = names.iter().map(|k| StorageRow::Item(stored(k)));
+        Outcome::Storage([StorageRow::Header(Area::Local, names.len())].into_iter().chain(items).collect())
+    };
+    done(&mut app, rows(&["b", "c"]));
+    assert_eq!(keys(&mut app, "dd"), [], "a heading cannot be deleted");
+    keys(&mut app, "jj");
+    app.update(Msg::Tick);
+    done(&mut app, rows(&["a", "b", "c"]));
+    assert_eq!(app.cursor(), 3, "the same item stays selected");
+    assert_eq!(keys(&mut app, "yy"), export(ExportItem::Text(r#"{"a":1}"#.into())));
+    assert_eq!(press(&mut app, "dd", true), [], "a paste must not delete anything");
+    let delete = Effect::DeleteStorage { origin: "http://a".into(), item: stored("c") };
+    assert_eq!(keys(&mut app, "dd"), [delete]);
+    keys(&mut app, "<CR>");
+    assert!(pager(&app).lines.contains(&"  \"a\": 1".to_string()));
+    keys(&mut app, "q1");
+    assert!(keys(&mut app, "dd").is_empty() && app.status_is_error);
+}
+
+#[test]
+fn shows_source_files_with_line_numbers() {
+    let mut app = app();
+    keys(&mut app, "4");
+    let file = Resource { frame: "t".into(), url: "http://a/x.js".into(), kind: "Script".into(), size: 1 };
+    done(&mut app, Outcome::Sources(Ok(vec![file.clone()])));
+    let item = ExportItem::Resource { resource: file.clone(), request: None };
+    assert_eq!(keys(&mut app, "<CR>"), [Effect::Export { item, to: Destination::Popup }]);
+    done(&mut app, Outcome::Exported(Ok(Exported::Output("a\nb".into()))));
+    assert_eq!(pager(&app).lines, ["  1 │ a", "  2 │ b"]);
+    assert_eq!(keys(&mut app, "yy"), export(ExportItem::Text("a\nb".into())), "copies without the numbers");
+}
+
+#[test]
+fn opens_the_start_url_after_attaching() {
+    let mut app = App::new();
+    app.start_url = Some("http://a/".into());
+    app.attach(target("t"));
+    let open = Effect::Navigate("http://a/".into());
+    assert_eq!(done(&mut app, Outcome::Attached(target("t"))), [Effect::LoadDocument, open]);
+    app.attach(target("t"));
+    assert_eq!(done(&mut app, Outcome::Attached(target("t"))), [Effect::LoadDocument]);
+}
+
+#[test]
+fn reloads_and_navigates() {
+    let mut app = app();
+    assert_eq!(keys(&mut app, "r"), [Effect::Reload { hard: false }]);
+    assert_eq!(keys(&mut app, "R"), [Effect::Reload { hard: true }]);
+    assert_eq!(press(&mut app, "r", true), []);
+    assert_eq!(
+        keys(&mut app, ":goto localhost:3000<CR>"),
+        [Effect::Navigate("http://localhost:3000".into())]
+    );
+    assert_eq!(keys(&mut app, ":goto<CR>"), []);
+    assert!(app.status_is_error);
 }

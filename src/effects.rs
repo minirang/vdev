@@ -15,6 +15,7 @@ use tokio::time::timeout;
 use crate::app::console::{ConsoleEntry, entry_from_evaluate};
 use crate::app::dom::NodeId;
 use crate::app::network::to_curl;
+use crate::app::panels::{Area, resources, storage_rows};
 use crate::app::popup::Body;
 use crate::app::{Destination, Effect, ExportItem, Exported, Msg, Outcome};
 use crate::cdp::browser::{Target, list_targets};
@@ -39,6 +40,28 @@ const SERIALIZE: &str = r#"function () {
         return out;
     }, 2);
 }"#;
+
+/// 페이지 로딩 지표. CLS는 web-vitals처럼 1초 안에 이어진 밀림을 5초까지 묶어 가장 큰 묶음을 쓴다.
+const VITALS: &str = r#"(async () => {
+    const read = type => new Promise(done => {
+        const found = [];
+        try {
+            const observer = new PerformanceObserver(list => found.push(...list.getEntries()));
+            observer.observe({ type, buffered: true });
+            setTimeout(() => { found.push(...observer.takeRecords()); observer.disconnect(); done(found) }, 50);
+        } catch { done(found) }
+    });
+    const [paints, shifts] = await Promise.all([read("largest-contentful-paint"), read("layout-shift")]);
+    let cls = 0, sum = 0, first = 0, last = -Infinity;
+    for (const s of shifts.filter(s => !s.hadRecentInput)) {
+        if (s.startTime - last > 1000 || s.startTime - first > 5000) { sum = 0; first = s.startTime }
+        last = s.startTime;
+        cls = Math.max(cls, sum += s.value);
+    }
+    const nav = performance.getEntriesByType("navigation")[0] ?? {};
+    return { cls, lcp: paints.at(-1)?.startTime, ttfb: nav.responseStart, dcl: nav.domContentLoadedEventEnd,
+        load: nav.loadEventEnd, fcp: performance.getEntriesByName("first-contentful-paint")[0]?.startTime };
+})()"#;
 
 /// 연결 하나가 보내는 메시지에 번호를 붙인다.
 #[derive(Clone)]
@@ -120,6 +143,77 @@ impl Runner {
                     reporter.send(Outcome::Hits { query, result });
                 });
             }
+            Effect::LoadStyles(node) => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    let ask = async |method| ask(&client, method, json!({ "nodeId": node })).await;
+                    let (matched, box_model) =
+                        tokio::join!(ask("CSS.getMatchedStylesForNode"), ask("DOM.getBoxModel"));
+                    reporter.send(Outcome::Styles { node, matched, box_model });
+                });
+            }
+            Effect::LoadSources => {
+                self.call("Page.getResourceTree", json!({}), move |result| {
+                    reporter.send(Outcome::Sources(result.map(|r| resources(&r)).map_err(|e| e.to_string())));
+                });
+            }
+            Effect::LoadStorage { origin } => {
+                let client = self.client();
+                tokio::spawn(async move { reporter.send(load_storage(&client, &origin).await) });
+            }
+            Effect::DeleteStorage { origin, item } => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    let (method, params) = match item.scope {
+                        Some((domain, path)) => (
+                            "Network.deleteCookies",
+                            json!({ "name": item.key, "domain": domain, "path": path }),
+                        ),
+                        None => {
+                            let id = storage_id(&origin, item.area);
+                            ("DOMStorage.removeDOMStorageItem", json!({ "storageId": id, "key": item.key }))
+                        }
+                    };
+                    let client_ref = client.as_ref().ok_or(CdpError::Closed);
+                    let result = match client_ref {
+                        Ok(client) => client.send(method, params).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        reporter.send(Outcome::Failed(format!("지우지 못했습니다: {error}")));
+                    }
+                    reporter.send(load_storage(&client, &origin).await);
+                });
+            }
+            Effect::LoadMetrics => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    let params = json!({ "expression": VITALS, "awaitPromise": true, "returnByValue": true, "silent": true });
+                    let (metrics, mut vitals) = tokio::join!(
+                        ask(&client, "Performance.getMetrics", json!({})),
+                        ask(&client, "Runtime.evaluate", params)
+                    );
+                    reporter.send(Outcome::Metrics { metrics, vitals: vitals["result"]["value"].take() });
+                });
+            }
+            Effect::Reload { hard } => {
+                self.call("Page.reload", json!({ "ignoreCache": hard }), move |result| {
+                    if let Err(error) = result {
+                        reporter.send(Outcome::Failed(error.to_string()));
+                    }
+                });
+            }
+            Effect::Navigate(url) => {
+                self.call("Page.navigate", json!({ "url": url }), move |result| {
+                    let problem = match &result {
+                        Ok(reply) => reply["errorText"].as_str().map(String::from),
+                        Err(error) => Some(error.to_string()),
+                    };
+                    if let Some(problem) = problem {
+                        reporter.send(Outcome::Failed(format!("열지 못했습니다: {problem}")));
+                    }
+                });
+            }
             Effect::Eval(source) => {
                 let (client, shell) = (self.client(), self.shell.clone());
                 let in_page = Arc::new(AtomicBool::new(false));
@@ -133,7 +227,7 @@ impl Runner {
             Effect::Cancel => self.cancel(),
             Effect::FetchBody { serial, id } => {
                 self.call("Network.getResponseBody", json!({ "requestId": id }), move |result| {
-                    let result = result.map_err(|e| e.to_string()).and_then(decode_body);
+                    let result = result.map_err(|e| e.to_string()).and_then(|r| decode_body(&r, "body"));
                     reporter.send(Outcome::Body { serial, result });
                 });
             }
@@ -247,7 +341,7 @@ async fn connect(target: &Target, reporter: &Reporter) -> anyhow::Result<Client>
         let _ = closed.send(Msg::Closed { conn, reason });
     };
     let client = Client::connect(&target.ws_url, on_event, on_close).await?;
-    for domain in ["DOM", "Overlay", "Runtime", "Log", "Network", "Page"] {
+    for domain in ["DOM", "Overlay", "Runtime", "Log", "Network", "Page", "CSS", "Performance"] {
         let method = format!("{domain}.enable");
         let result = timeout(Duration::from_secs(10), client.send(&method, json!({}))).await;
         result.map_err(|_| anyhow::anyhow!("탭이 응답하지 않습니다"))?.map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -316,8 +410,31 @@ async fn evaluate(
     Ok(entry_from_evaluate(&response))
 }
 
-fn decode_body(response: Value) -> Result<Body, String> {
-    let body = response["body"].as_str().unwrap_or_default();
+/// 패널을 채우는 요청. 실패하거나 페이지가 바빠서 늦으면 빈 값으로 둔다.
+async fn ask(client: &Option<Client>, method: &str, params: Value) -> Value {
+    let Some(client) = client else { return Value::Null };
+    timeout(Duration::from_secs(5), client.send(method, params))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+fn storage_id(origin: &str, area: Area) -> Value {
+    json!({ "securityOrigin": origin, "isLocalStorage": area == Area::Local })
+}
+
+async fn load_storage(client: &Option<Client>, origin: &str) -> Outcome {
+    let items = async |area| {
+        ask(client, "DOMStorage.getDOMStorageItems", json!({ "storageId": storage_id(origin, area) })).await
+    };
+    let (local, session, cookies) =
+        tokio::join!(items(Area::Local), items(Area::Session), ask(client, "Network.getCookies", json!({})));
+    Outcome::Storage(storage_rows(&local, &session, &cookies))
+}
+
+fn decode_body(response: &Value, field: &str) -> Result<Body, String> {
+    let body = response[field].as_str().unwrap_or_default();
     let bytes = match response["base64Encoded"] == true {
         true => BASE64_STANDARD.decode(body).map_err(|e| e.to_string())?,
         false => body.into(),
@@ -327,8 +444,9 @@ fn decode_body(response: Value) -> Result<Body, String> {
 
 /// 내보낼 항목의 내용을 가져온다.
 async fn resolve(client: Option<Client>, shell: &Shell, item: ExportItem) -> Result<Vec<u8>, String> {
+    let connection = client.clone();
     let call = |method: &'static str, params: Value| async move {
-        let client = client.ok_or(CdpError::Closed);
+        let client = connection.ok_or(CdpError::Closed);
         match client {
             Ok(client) => client.send(method, params).await,
             Err(error) => Err(error),
@@ -353,7 +471,21 @@ async fn resolve(client: Option<Client>, shell: &Shell, item: ExportItem) -> Res
         ExportItem::Body(id) => {
             let result = call("Network.getResponseBody", json!({ "requestId": id })).await;
             let result = result.map_err(|e| format!("본문을 가져오지 못했습니다: {e}"))?;
-            Ok(decode_body(result)?.bytes)
+            Ok(decode_body(&result, "body")?.bytes)
+        }
+        ExportItem::Resource { resource, request } => {
+            let params = json!({ "frameId": resource.frame, "url": resource.url });
+            let mut content = ask(&client, "Page.getResourceContent", params).await;
+            if content.is_null()
+                && let Some(id) = request
+            {
+                content = ask(&client, "Network.getResponseBody", json!({ "requestId": id })).await;
+                content["content"] = content["body"].take();
+            }
+            if !content["content"].is_string() {
+                return Err("Chrome이 이 파일을 갖고 있지 않습니다. r로 새로고침한 뒤 다시 여세요".into());
+            }
+            Ok(decode_body(&content, "content")?.bytes)
         }
         ExportItem::Curl(mut request) => {
             if request.has_post_data && request.post_data.is_none() {
