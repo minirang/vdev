@@ -34,7 +34,7 @@ impl fmt::Display for CdpError {
     }
 }
 
-type Reply = oneshot::Sender<Result<Value, CdpError>>;
+type Reply = Box<dyn FnOnce(Result<Value, CdpError>) + Send>;
 
 /// 응답을 기다리는 요청. 연결이 끝나면 `None`이 된다.
 #[derive(Default)]
@@ -46,19 +46,37 @@ impl Pending {
     }
 
     fn close(&self) {
-        for (_, reply) in self.lock().take().into_iter().flatten() {
-            let _ = reply.send(Err(CdpError::Closed));
+        let waiting = self.lock().take();
+        for (_, reply) in waiting.into_iter().flatten() {
+            reply(Err(CdpError::Closed));
         }
     }
 }
 
-#[derive(Clone)]
-pub struct Client {
-    next_id: Arc<AtomicU64>,
+struct Connection {
+    next_id: AtomicU64,
     pending: Arc<Pending>,
     outgoing: mpsc::UnboundedSender<Message>,
     reader: AbortHandle,
 }
+
+impl Connection {
+    fn close(&self) {
+        self.reader.abort();
+        self.pending.close();
+        let _ = self.outgoing.send(Message::Close(None));
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// 복제본이 모두 사라지면 연결을 닫는다.
+#[derive(Clone)]
+pub struct Client(Arc<Connection>);
 
 impl Client {
     /// 이벤트와 응답은 받은 순서대로 전달한다. `on_close`는 상대가 연결을 끊었을 때만 부른다.
@@ -96,7 +114,7 @@ impl Client {
                 if let Some(id) = message["id"].as_u64() {
                     let reply = waiting.lock().as_mut().and_then(|p| p.remove(&id));
                     if let Some(reply) = reply {
-                        let _ = reply.send(match message["error"]["message"].as_str() {
+                        reply(match message["error"]["message"].as_str() {
                             Some(error) => Err(CdpError::Protocol(error.into())),
                             None => Ok(message["result"].take()),
                         });
@@ -112,21 +130,44 @@ impl Client {
             on_close(reason.into());
         });
 
-        Ok(Client { next_id: Arc::default(), pending, outgoing, reader: reader.abort_handle() })
+        let connection =
+            Connection { next_id: AtomicU64::new(1), pending, outgoing, reader: reader.abort_handle() };
+        Ok(Client(Arc::new(connection)))
     }
 
     pub async fn send(&self, method: &str, params: Value) -> Result<Value, CdpError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply, response) = oneshot::channel();
-        self.pending.lock().as_mut().ok_or(CdpError::Closed)?.insert(id, reply);
-        let request = json!({ "id": id, "method": method, "params": params }).to_string();
-        self.outgoing.send(Message::text(request)).map_err(|_| CdpError::Closed)?;
+        self.call(method, params, move |result| {
+            let _ = reply.send(result);
+        });
         response.await.unwrap_or(Err(CdpError::Closed))
     }
 
+    /// 부른 순서대로 보내고, `on_reply`는 앞뒤 이벤트와의 순서를 지켜 부른다.
+    pub fn call(
+        &self,
+        method: &str,
+        params: Value,
+        on_reply: impl FnOnce(Result<Value, CdpError>) + Send + 'static,
+    ) {
+        let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
+        let rejected = match self.0.pending.lock().as_mut() {
+            Some(pending) => {
+                pending.insert(id, Box::new(on_reply));
+                None
+            }
+            None => Some(on_reply),
+        };
+        match rejected {
+            Some(on_reply) => on_reply(Err(CdpError::Closed)),
+            None => {
+                let request = json!({ "id": id, "method": method, "params": params }).to_string();
+                let _ = self.0.outgoing.send(Message::text(request));
+            }
+        }
+    }
+
     pub fn close(&self) {
-        self.reader.abort();
-        self.pending.close();
-        let _ = self.outgoing.send(Message::Close(None));
+        self.0.close();
     }
 }

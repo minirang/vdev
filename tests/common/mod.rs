@@ -27,10 +27,13 @@ impl TestChrome {
         })
     }
 
-    fn start() -> TestChrome {
+    pub fn start() -> TestChrome {
         let profile = tempfile::tempdir().unwrap();
         let child = Command::new(find_browser().expect("Chrome is required for these tests"))
             .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run"])
+            // 뒤에 있는 탭도 제 속도로 돌게 한다. 테스트의 탭은 대부분 뒤에 있다.
+            .args(["--disable-background-timer-throttling", "--disable-renderer-backgrounding"])
+            .arg("--disable-backgrounding-occluded-windows")
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .arg("about:blank")
             .stdin(Stdio::null())
@@ -53,6 +56,14 @@ impl TestChrome {
     pub async fn tab(&self, url: &str) -> Target {
         new_tab(self.port, url).await.unwrap()
     }
+
+    pub async fn close_tab(&self, id: String) {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        let request =
+            format!("GET /json/close/{id} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let _ = socket.read(&mut [0; 256]).await;
+    }
 }
 
 impl Drop for TestChrome {
@@ -72,7 +83,7 @@ impl Drop for TestChrome {
 
 pub type Route = (&'static str, &'static str, Vec<u8>);
 
-/// `(경로, content-type, 본문)`을 돌려주는 HTTP 서버. 모르는 경로는 404.
+/// `(경로, content-type, 본문)`을 돌려주는 HTTP 서버. `/echo`는 요청 본문을 돌려주고, 모르는 경로는 404.
 pub async fn serve(routes: Vec<Route>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -81,17 +92,30 @@ pub async fn serve(routes: Vec<Route>) -> u16 {
         while let Ok((mut socket, _)) = listener.accept().await {
             let routes = routes.clone();
             tokio::spawn(async move {
-                let mut head = Vec::new();
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    if socket.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                let mut request = Vec::new();
+                let head_end = loop {
+                    if let Some(n) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break n + 4;
+                    }
+                    if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                };
+                let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+                let length =
+                    head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok());
+                while request.len() < head_end + length.unwrap_or(0) {
+                    if socket.read_buf(&mut request).await.unwrap_or(0) == 0 {
                         return;
                     }
                 }
-                let head = String::from_utf8_lossy(&head).into_owned();
                 let path = head.split(' ').nth(1).unwrap_or_default();
-                let found = routes.iter().find(|r| r.0 == path);
-                let (status, kind, body) =
-                    found.map_or(("404 Not Found", "text/plain", &b""[..]), |r| ("200 OK", r.1, &r.2[..]));
+                let found = routes.iter().find(|r| r.0.to_lowercase() == path);
+                let (status, kind, body) = match found {
+                    Some(r) => ("200 OK", r.1, &r.2[..]),
+                    None if path.starts_with("/echo") => ("200 OK", "text/plain", &request[head_end..]),
+                    None => ("404 Not Found", "text/plain", &b""[..]),
+                };
                 let reply = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()

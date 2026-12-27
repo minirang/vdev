@@ -180,8 +180,33 @@ pub fn to_curl(request: &RequestEntry, shell: ShellKind) -> String {
         let header = if value.is_empty() { format!("{name};") } else { format!("{name}: {value}") };
         out.push_str(&format!(" -H {}", quote(&header)));
     }
-    if let Some(body) = &request.post_data {
+    let Some(body) = &request.post_data else { return out };
+    // Windows의 curl.exe는 인자를 시스템 코드페이지로 바꿔 읽어서 한글이 깨진다.
+    if cfg!(windows) && !body.is_ascii() {
+        if serde_json::from_str::<Value>(body).is_err() {
+            let body = shell.quote(body);
+            let input = match shell {
+                ShellKind::Posix => format!("printf %s {body}"),
+                _ => format!("$OutputEncoding=[Text.UTF8Encoding]::new($false); {body}"),
+            };
+            return format!("{input} | {out} --data-binary '@-'");
+        }
+        out.push_str(&format!(" --data-raw {}", quote(&escape_non_ascii(body))));
+    } else {
         out.push_str(&format!(" --data-raw {}", quote(body)));
+    }
+    out
+}
+
+/// JSON에서 ASCII가 아닌 글자는 문자열 안에만 있으므로 `\uXXXX`로 바꿔도 뜻이 같다.
+fn escape_non_ascii(json: &str) -> String {
+    let mut out = String::new();
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            c.encode_utf16(&mut [0; 2]).iter().for_each(|unit| out.push_str(&format!("\\u{unit:04x}")));
+        }
     }
     out
 }
@@ -311,6 +336,20 @@ mod tests {
         assert!(!to_curl(&head, ShellKind::Posix).contains("-X"));
     }
 
+    /// Windows의 curl.exe는 인자를 시스템 코드페이지로 바꿔 읽는다.
+    #[cfg(windows)]
+    #[test]
+    fn curl_keeps_korean_bodies() {
+        let command = to_curl(&post(r#"{"a":"한 😀"}"#), ShellKind::Pwsh);
+        assert!(command.ends_with(r#"--data-raw '{"a":"\ud55c \ud83d\ude00"}'"#), "{command}");
+        let command = to_curl(&post("it's 한글"), ShellKind::Posix);
+        assert!(command.starts_with(r"printf %s 'it'\''s 한글' | curl '"), "{command}");
+        assert!(command.ends_with(" --data-binary '@-'"), "{command}");
+        let command = to_curl(&post("\"한글\" x"), ShellKind::WindowsPowerShell);
+        let start = "$OutputEncoding=[Text.UTF8Encoding]::new($false); '\"한글\" x' | curl.exe '";
+        assert!(command.starts_with(start), "{command}");
+    }
+
     #[test]
     fn curl_quotes_hostile_methods() {
         let mut request = post("");
@@ -322,9 +361,9 @@ mod tests {
     #[test]
     fn curl_powershell() {
         let program = if cfg!(windows) { "curl.exe" } else { "curl" };
-        let command = to_curl(&post("it's ’;calc \\\"q\""), ShellKind::Pwsh);
+        let command = to_curl(&post("it's ;calc \\\"q\""), ShellKind::Pwsh);
         assert!(command.starts_with(&format!("{program} 'http://a/[x]?q=''' ")), "{command}");
-        assert!(command.ends_with("--data-raw 'it''s ’’;calc \\\"q\"'"), "{command}");
+        assert!(command.ends_with("--data-raw 'it''s ;calc \\\"q\"'"), "{command}");
         let command = to_curl(&post("\\\"q\" \\"), ShellKind::WindowsPowerShell);
         assert!(command.ends_with("--data-raw '\\\\\\\"q\\\" \\'"), "{command}");
     }

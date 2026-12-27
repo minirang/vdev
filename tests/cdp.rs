@@ -52,6 +52,28 @@ async fn events_precede_response() {
 }
 
 #[tokio::test]
+async fn replies_keep_their_place_among_events() {
+    let chrome = TestChrome::shared();
+    let (client, events, _) = connect(&chrome).await;
+    client.send("Runtime.enable", json!({})).await.unwrap();
+    events.lock().unwrap().clear();
+    let script = "console.log(1); setTimeout(() => console.log(2)); 0";
+    let sink = events.clone();
+    client.call("Runtime.evaluate", json!({ "expression": script }), move |reply| {
+        reply.unwrap();
+        sink.lock().unwrap().push("reply".into());
+    });
+    let wait = async {
+        while events.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(Duration::from_secs(10), wait).await.unwrap();
+    let log = "Runtime.consoleAPICalled";
+    assert_eq!(*events.lock().unwrap(), [log, "reply", log]);
+}
+
+#[tokio::test]
 async fn large_message() {
     let chrome = TestChrome::shared();
     let (client, ..) = connect(&chrome).await;

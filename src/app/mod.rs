@@ -23,6 +23,8 @@ use network::{NetworkLog, RequestEntry};
 use popup::{Body, BodyState, Pager, Popup, describe, missing_body};
 use ring::Ring;
 
+const BUSY: &str = "이전 입력을 실행하는 중입니다. Ctrl-c로 취소할 수 있습니다";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
     Normal,
@@ -59,10 +61,18 @@ pub enum Outcome {
     AttachFailed(String),
     Document(Result<Value, String>),
     Attributes(Vec<(NodeId, Value)>),
-    Hits { query: String, result: Result<Vec<NodeId>, String> },
+    Hits {
+        query: String,
+        result: Result<Vec<NodeId>, String>,
+    },
     Evaluated(Result<ConsoleEntry, String>),
-    Body { serial: u64, result: Result<Body, String> },
+    Body {
+        serial: u64,
+        result: Result<Body, String>,
+    },
     Exported(Result<Exported, String>),
+    /// `:!`로 실행한 명령의 출력.
+    Piped(Result<String, String>),
     Tabs(Result<Vec<Target>, String>),
     Failed(String),
 }
@@ -105,7 +115,8 @@ pub enum Effect {
     SearchDom(String),
     /// 사용자가 입력한 JS. `sh` 구문이 들어 있으면 로컬 명령을 실행하므로 Insert 제출로만 만든다.
     Eval(String),
-    CancelEval,
+    /// 돌고 있는 `Eval`이나 `Destination::Pipe`를 중단한다.
+    Cancel,
     FetchBody {
         serial: u64,
         id: String,
@@ -142,7 +153,8 @@ pub struct App {
     pub target: Option<Target>,
     /// 연결할 때마다 늘어난다. 이전 연결에서 늦게 온 메시지를 거르는 데 쓴다.
     pub conn: u64,
-    pub evaluating: bool,
+    /// 사용자가 실행한 JS나 로컬 명령이 돌고 있다. 한 번에 하나만 실행한다.
+    pub running: bool,
     /// Elements는 `dom.selected`를 쓴다.
     cursors: [usize; 3],
     offsets: [usize; 3],
@@ -176,7 +188,7 @@ impl App {
             status_is_error: false,
             target: None,
             conn: 0,
-            evaluating: false,
+            running: false,
             cursors: [0; 3],
             offsets: [0; 3],
             searches: [None, None, None],
@@ -232,7 +244,7 @@ impl App {
         self.target = None;
         self.highlighted = None;
         self.notice(format!("연결하는 중: {}", target.url));
-        let cancel = std::mem::take(&mut self.evaluating).then_some(Effect::CancelEval);
+        let cancel = std::mem::take(&mut self.running).then_some(Effect::Cancel);
         cancel.into_iter().chain([Effect::Attach { target, conn: self.conn }]).collect()
     }
 
@@ -324,8 +336,8 @@ impl App {
 
     fn edit(&mut self, key: KeyEvent, burst: bool) -> Vec<Effect> {
         let interrupt = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
-        if interrupt && self.evaluating {
-            return vec![Effect::CancelEval];
+        if interrupt && self.running {
+            return vec![Effect::Cancel];
         }
         let erased =
             key.code == KeyCode::Backspace && self.prompt.text().is_empty() && self.mode != Mode::Insert;
@@ -394,9 +406,9 @@ impl App {
         if source.trim().is_empty() {
             return vec![];
         }
-        let problem = match (&self.target, self.evaluating) {
+        let problem = match (&self.target, self.running) {
             (None, _) => Some("연결된 탭이 없습니다. :tabs로 탭을 고르세요"),
-            (_, true) => Some("이전 입력을 실행하는 중입니다. Ctrl-c로 취소할 수 있습니다"),
+            (_, true) => Some(BUSY),
             _ => None,
         };
         if let Some(problem) = problem {
@@ -411,7 +423,7 @@ impl App {
         self.draft.clear();
         self.push_console(ConsoleEntry::new(Level::Input, source.trim_end()));
         self.cursors[View::Console as usize] = self.console.len() - 1;
-        self.evaluating = true;
+        self.running = true;
         vec![Effect::Eval(source)]
     }
 
@@ -421,7 +433,13 @@ impl App {
                 self.error("실행할 명령을 입력하세요. 예: :!jq .");
                 return vec![];
             }
-            return self.export(Destination::Pipe(command.trim().into()));
+            if self.running {
+                self.error(BUSY);
+                return vec![];
+            }
+            let effects = self.export(Destination::Pipe(command.trim().into()));
+            self.running = !effects.is_empty();
+            return effects;
         }
         let (name, argument) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         match name {
@@ -458,8 +476,8 @@ impl App {
 
     fn act(&mut self, action: Action) -> Vec<Effect> {
         if action == Action::Interrupt {
-            if self.evaluating {
-                return vec![Effect::CancelEval];
+            if self.running {
+                return vec![Effect::Cancel];
             }
             self.notice("끝내려면 :q 또는 q를 누르세요");
             return vec![];
@@ -871,7 +889,7 @@ impl App {
                 }
             }
             Outcome::Evaluated(result) => {
-                if std::mem::take(&mut self.evaluating) {
+                if std::mem::take(&mut self.running) {
                     self.push_console(result.unwrap_or_else(|error| ConsoleEntry::new(Level::Error, error)));
                 }
             }
@@ -889,11 +907,17 @@ impl App {
             Outcome::Exported(Ok(Exported::Wrote { path, bytes })) => {
                 self.notice(format!("{}에 {bytes}바이트를 썼습니다", path.display()));
             }
-            Outcome::Exported(Ok(Exported::Output(text))) if text.is_empty() => {
-                self.notice("명령이 출력 없이 끝났습니다");
-            }
             Outcome::Exported(Ok(Exported::Output(text))) => self.show_output(text),
-            Outcome::Exported(Err(error)) if error.contains('\n') => self.show_output(error),
+            Outcome::Piped(result) => {
+                if std::mem::take(&mut self.running) {
+                    match result {
+                        Ok(text) if text.is_empty() => self.notice("명령이 출력 없이 끝났습니다"),
+                        Ok(text) => self.show_output(text),
+                        Err(error) if error.contains('\n') => self.show_output(error),
+                        Err(error) => self.error(error),
+                    }
+                }
+            }
             Outcome::Tabs(Ok(targets)) if targets.is_empty() => self.error("열린 탭이 없습니다"),
             Outcome::Tabs(Ok(targets)) => {
                 let current = self.target.as_ref().map(|t| &t.id);

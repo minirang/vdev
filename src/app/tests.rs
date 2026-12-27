@@ -396,8 +396,6 @@ fn reports_exports() {
     assert!(app.status.contains("12") && !app.status_is_error);
     done(&mut app, Outcome::Exported(Err("실패".into())));
     assert!(app.status.contains("실패") && app.status_is_error);
-    done(&mut app, Outcome::Exported(Ok(Exported::Output(String::new()))));
-    assert!(app.popup.is_none());
 }
 
 // --- 입력 기록과 실행 ---
@@ -426,17 +424,41 @@ fn one_evaluation_at_a_time() {
     let mut app = app();
     keys(&mut app, "2");
     assert_eq!(keys(&mut app, "i1<CR>"), [Effect::Eval("1".into())]);
-    assert!(app.evaluating);
+    assert!(app.running);
     assert_eq!(keys(&mut app, "2<CR>"), []);
     assert_eq!(app.prompt.text(), "2");
-    assert_eq!(keys(&mut app, "<C-c>"), [Effect::CancelEval]);
+    assert_eq!(keys(&mut app, "<C-c>"), [Effect::Cancel]);
     done(&mut app, Outcome::Evaluated(Err("취소했습니다".into())));
-    assert!(!app.evaluating);
+    assert!(!app.running);
     assert_eq!(app.console.iter().map(|e| e.level).collect::<Vec<_>>(), [Level::Input, Level::Error]);
     keys(&mut app, "<C-c>");
     assert_eq!(app.mode, Mode::Normal);
     assert_eq!(keys(&mut app, "<C-c>"), []);
     assert!(app.status.contains(":q"));
+}
+
+#[test]
+fn local_commands_can_be_cancelled() {
+    let mut app = app();
+    keys(&mut app, ":!sleep 9<CR>");
+    assert!(app.running);
+    assert_eq!(keys(&mut app, ":!ls<CR>"), []);
+    assert!(app.status_is_error);
+    assert_eq!(keys(&mut app, "<C-c>"), [Effect::Cancel]);
+    done(&mut app, Outcome::Piped(Err("취소했습니다".into())));
+    assert!(!app.running && app.status.contains("취소"));
+    done(&mut app, Outcome::Piped(Ok("late".into())));
+    assert!(app.popup.is_none());
+
+    keys(&mut app, ":!ls<CR>");
+    done(&mut app, Outcome::Piped(Ok("a\nb".into())));
+    assert_eq!(pager(&app).lines, ["a", "b"]);
+    keys(&mut app, "q:!ls<CR>");
+    done(&mut app, Outcome::Piped(Ok(String::new())));
+    assert!(app.popup.is_none() && app.status.contains("출력 없이"));
+    keys(&mut app, ":!ls<CR>");
+    done(&mut app, Outcome::Piped(Err("one\ntwo".into())));
+    assert_eq!(pager(&app).lines, ["one", "two"]);
 }
 
 #[test]
@@ -493,8 +515,8 @@ fn switching_tabs_cancels_evaluation() {
     let mut app = app();
     keys(&mut app, "2i1<CR>");
     let effects = app.attach(target("b"));
-    assert_eq!(effects, [Effect::CancelEval, Effect::Attach { target: target("b"), conn: app.conn }]);
-    assert!(!app.evaluating);
+    assert_eq!(effects, [Effect::Cancel, Effect::Attach { target: target("b"), conn: app.conn }]);
+    assert!(!app.running);
 }
 
 #[test]

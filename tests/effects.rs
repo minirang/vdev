@@ -1,0 +1,357 @@
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{Route, TestChrome, serve};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::{Semaphore, SemaphorePermit};
+use vdev::app::console::Level;
+use vdev::app::network::to_curl;
+use vdev::app::popup::Popup;
+use vdev::app::{App, Destination, Effect, ExportItem, Msg};
+use vdev::cdp::browser::Target;
+use vdev::effects::Runner;
+use vdev::shell::run::Shell;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+/// 한꺼번에 여는 탭 수. 너무 많으면 Chrome이 느려져 시간 제한에 걸린다.
+static TABS: Semaphore = Semaphore::const_new(5);
+
+/// 화면만 없는 vdev. 클립보드는 가짜라서 사용자의 클립보드를 건드리지 않는다.
+struct Session {
+    app: App,
+    runner: Runner,
+    messages: UnboundedReceiver<Msg>,
+    copied: Arc<Mutex<Vec<String>>>,
+    chrome: Arc<TestChrome>,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl Session {
+    async fn open(html: &str) -> Session {
+        Session::serve(html, vec![]).await.0
+    }
+
+    async fn serve(html: &str, routes: Vec<Route>) -> (Session, u16) {
+        Session::serve_in(TestChrome::shared(), html, routes).await
+    }
+
+    async fn serve_in(chrome: Arc<TestChrome>, html: &str, mut routes: Vec<Route>) -> (Session, u16) {
+        routes.push(("/", "text/html; charset=utf-8", html.into()));
+        let port = serve(routes).await;
+        let permit = TABS.acquire().await.unwrap();
+        let target = chrome.tab("about:blank").await;
+        let (tx, messages) = unbounded_channel();
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let sink = copied.clone();
+        let copy = Box::new(move |text| {
+            sink.lock().unwrap().push(text);
+            Ok(())
+        });
+        let runner = Runner::new(chrome.port, Shell::detect(None).unwrap(), copy, tx);
+        let mut session = Session { app: App::new(), runner, messages, copied, chrome, _permit: permit };
+        session.attach(target).await;
+        // 연결한 뒤에 열어야 첫 요청부터 기록된다.
+        session.js(&format!("location.href = 'http://127.0.0.1:{port}/'; 0")).await.unwrap();
+        while session.js("document.readyState + location.port").await != Ok(format!("complete{port}")) {}
+        session.until("document", |app| !app.dom.rows().is_empty()).await;
+        session.keys("1");
+        (session, port)
+    }
+
+    async fn attach(&mut self, target: Target) {
+        let effects = self.app.attach(target);
+        effects.into_iter().for_each(|e| self.runner.run(e));
+        self.until("attach", |app| app.target.is_some() && !app.dom.rows().is_empty()).await;
+    }
+
+    fn update(&mut self, msg: Msg) {
+        self.app.update(msg).into_iter().for_each(|e| self.runner.run(e));
+    }
+
+    fn keys(&mut self, input: &str) {
+        let mut rest = input;
+        while let Some(c) = rest.chars().next() {
+            let special = [
+                ("<CR>", KeyEvent::from(KeyCode::Enter)),
+                ("<Esc>", KeyEvent::from(KeyCode::Esc)),
+                ("<C-c>", KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ];
+            let found = special.into_iter().find(|(name, _)| rest.starts_with(name));
+            let (length, key) = found
+                .map_or((c.len_utf8(), KeyEvent::from(KeyCode::Char(c))), |(name, key)| (name.len(), key));
+            rest = &rest[length..];
+            self.update(Msg::Key { key, burst: false });
+        }
+    }
+
+    async fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done(&self.app) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(msg) = tokio::time::timeout(left, self.messages.recv()).await else {
+                panic!(
+                    "timed out: {what}; status: {}; console: {:?}",
+                    self.app.status,
+                    self.app.console.iter().collect::<Vec<_>>()
+                );
+            };
+            self.update(msg.unwrap());
+        }
+    }
+
+    /// 콘솔에 입력하고 결과 텍스트를 돌려준다. 오류면 `Err`.
+    async fn js(&mut self, source: &str) -> Result<String, String> {
+        self.keys("<Esc>2i");
+        self.keys(source);
+        self.keys("<CR><Esc>");
+        self.until(source, |app| !app.running).await;
+        let entry =
+            self.app.console.iter().rev().find(|e| matches!(e.level, Level::Output | Level::Error)).unwrap();
+        if entry.level == Level::Output { Ok(entry.text.clone()) } else { Err(entry.text.clone()) }
+    }
+
+    async fn copied(&mut self) -> String {
+        let copied = self.copied.clone();
+        self.until("copy", move |_| !copied.lock().unwrap().is_empty()).await;
+        self.copied.lock().unwrap().pop().unwrap()
+    }
+
+    fn curl_for(&self, shell: &Shell) -> String {
+        to_curl(self.app.network.entries().get(self.app.cursor()).unwrap(), shell.kind)
+    }
+
+    fn labels(&self) -> Vec<&str> {
+        self.app.dom.rows().iter().map(|r| r.label.as_str()).collect()
+    }
+}
+
+fn finished(app: &App, path: &str) -> bool {
+    app.network.entries().iter().any(|r| r.url.ends_with(path) && r.finished.is_some())
+}
+
+fn output(app: &App) -> Option<String> {
+    match &app.popup {
+        Some(Popup::Output { pager } | Popup::Request { pager, .. }) => Some(pager.lines.join("\n")),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn evaluates_with_shell_output() {
+    let mut s = Session::open("").await;
+    assert_eq!(s.js("sh`echo hi`.length").await.unwrap(), "2");
+    assert_eq!(s.js("sh`echo '한글 \"q\" \\`x'`").await.unwrap(), "한글 \"q\" `x");
+    assert_eq!(s.js("await Promise.resolve(3)").await.unwrap(), "3");
+    assert_eq!(s.js("{a: 1}").await.unwrap(), "{a: 1}");
+    assert_eq!(s.js("{ let b = 2; b }").await.unwrap(), "2");
+    assert!(s.js("nope").await.unwrap_err().contains("ReferenceError"));
+}
+
+#[tokio::test]
+async fn shell_failure_skips_js() {
+    let mut s = Session::open("").await;
+    let error = s.js("window.ran = 1; sh`vdev-no-such-cmd`").await.unwrap_err();
+    assert!(error.contains("vdev-no-such-cmd"), "{error}");
+    assert_eq!(s.js("typeof window.ran").await.unwrap(), "undefined");
+}
+
+#[tokio::test]
+async fn page_text_is_not_expanded() {
+    let mut s = Session::open("<script>console.log('sh`echo x`')</script>").await;
+    s.until("page log", |app| app.console.iter().any(|e| e.text == "sh`echo x`")).await;
+    assert_eq!(s.js("'sh`echo x`'").await.unwrap(), "sh`echo x`");
+}
+
+#[tokio::test]
+async fn cancels_shell_and_busy_pages() {
+    // 바쁜 페이지가 같은 렌더러를 쓰는 다른 테스트의 탭을 막지 않게 한다.
+    let (mut s, _) = Session::serve_in(Arc::new(TestChrome::start()), "", vec![]).await;
+    let sleep = if cfg!(windows) { "Start-Sleep 20" } else { "sleep 20" };
+    for source in [format!("sh`{sleep}`"), "while (true) {}".into(), "await new Promise(() => {})".into()] {
+        s.keys("<Esc>2i");
+        s.keys(&source);
+        s.keys("<CR>");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let begin = Instant::now();
+        s.keys("<C-c>");
+        s.until("cancel", |app| !app.running).await;
+        assert!(begin.elapsed() < Duration::from_secs(2), "{source}");
+        assert_eq!(s.js("1+1").await.unwrap(), "2", "after {source}");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_wait_leaves_the_page_alone() {
+    let mut s = Session::open("<script>window.n = 0; setInterval(() => { window.n++ }, 5)</script>").await;
+    s.keys("2iawait new Promise(() => {})<CR>");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.keys("<C-c>");
+    s.until("cancel", |app| !app.running).await;
+    s.js("window.n = 0").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_ne!(s.js("window.n").await.unwrap(), "0", "timers must keep running");
+}
+
+#[tokio::test]
+async fn search_reveals_deep_nodes() {
+    let html = format!("{}<b id=deep>x</b>{}", "<div>".repeat(100), "</div>".repeat(100));
+    let mut s = Session::open(&html).await;
+    s.keys("/#deep<CR>");
+    s.until("hit", |app| app.search().is_some_and(|h| h.total == 1)).await;
+    assert_eq!(s.app.dom.rows()[s.app.cursor()].label, "<b id=\"deep\">x</b>");
+    s.keys("/no-such-thing<CR>");
+    s.until("no hit", |app| app.status_is_error && app.search().is_none()).await;
+}
+
+#[tokio::test]
+async fn expands_and_follows_mutations() {
+    let mut s = Session::open("<ul><li>a<li>b</ul>").await;
+    s.keys("/ul<CR>");
+    s.until("hit", |app| app.search().is_some()).await;
+    s.keys("l");
+    s.until("children", |app| app.dom.rows().iter().any(|r| r.label == "<li>b</li>")).await;
+    let script = "document.querySelector('li').remove(); document.body.id = 'x'; \
+                  document.querySelector('ul').style.color = 'red'; 0";
+    s.js(script).await.unwrap();
+    s.until("mutations", |app| {
+        let has = |label: &str| app.dom.rows().iter().any(|r| r.label == label);
+        !has("<li>a</li>") && has("<body id=\"x\">") && has("<ul style=\"color: red;\">")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tree_matches_a_page_that_changes_while_loading() {
+    let html = "<body><script>let n = 0; const add = () => { document.body.append(document.createElement('hr')); \
+                if (++n < 300) setTimeout(add); else document.title = 'done'; }; add()</script>";
+    let mut s = Session::open(html).await;
+    s.js("await new Promise(r => { const t = setInterval(() => document.title == 'done' && r(clearInterval(t))) })").await.unwrap();
+    s.js("document.body.append('end'); 0").await.unwrap();
+    s.until("last node", |app| app.dom.rows().iter().any(|r| r.label == "\"end\"")).await;
+    assert_eq!(s.labels().iter().filter(|l| **l == "<hr>").count(), 300);
+}
+
+#[tokio::test]
+async fn copies_html_and_json() {
+    let mut s = Session::open("<p id=p>한글 <b>b</b></p>").await;
+    s.keys("/#p<CR>");
+    s.until("hit", |app| app.search().is_some()).await;
+    s.keys("yy");
+    assert_eq!(s.copied().await, "<p id=\"p\">한글 <b>b</b></p>");
+    s.js("({a: {b: [1, 2, {c: '깊은 값'}]}})").await.unwrap();
+    s.keys("yy");
+    let want = "{\n  \"a\": {\n    \"b\": [\n      1,\n      2,\n      {\n        \"c\": \"깊은 값\"\n      }\n    ]\n  }\n}";
+    assert_eq!(s.copied().await, want);
+    s.js("window.loop = {}; loop.self = loop").await.unwrap();
+    s.keys("yy");
+    assert!(s.copied().await.contains("self"), "falls back to the shown text");
+}
+
+#[tokio::test]
+async fn saves_binary_bodies() {
+    let bytes = vec![0x89, b'P', 0, 0xff, 13, 10];
+    let script = "<script>fetch('/img').then(r => r.arrayBuffer())</script>";
+    let (mut s, _) = Session::serve(script, vec![("/img", "image/png", bytes.clone())]).await;
+    s.until("image", |app| finished(app, "/img")).await;
+    s.keys("3/img<CR>yy");
+    s.until("refusal", |app| app.status_is_error).await;
+    assert!(s.app.status.contains("바이너리"), "{}", s.app.status);
+    assert!(s.copied.lock().unwrap().is_empty());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("한글 이름.png");
+    s.keys(&format!(":w {}<CR>", path.display()));
+    s.until("write", |app| app.status.contains("6바이트")).await;
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn missing_body_is_reported() {
+    let mut s = Session::open("").await;
+    let item = ExportItem::Body("no-such-request".into());
+    s.runner.run(Effect::Export { item, to: Destination::Clipboard });
+    s.until("error", |app| app.status_is_error).await;
+    assert_eq!(s.js("1+1").await.unwrap(), "2");
+}
+
+#[tokio::test]
+async fn files_are_not_overwritten_by_default() {
+    let mut s = Session::open("").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "old").unwrap();
+    s.js("'new'").await.unwrap();
+    s.keys(&format!(":w {}<CR>", path.display()));
+    s.until("refusal", |app| app.status_is_error).await;
+    assert!(s.app.status.contains(":w!"), "{}", s.app.status);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    s.keys(&format!(":w! {}<CR>", path.display()));
+    s.until("write", |app| app.status.contains("3바이트")).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+}
+
+#[tokio::test]
+async fn pipes_to_local_commands() {
+    let mut s = Session::open("").await;
+    s.js("'b한글\\na\\n'").await.unwrap();
+    s.keys(if cfg!(windows) { ":!sort.exe<CR>" } else { ":!sort<CR>" });
+    s.until("output", |app| output(app).is_some()).await;
+    assert_eq!(output(&s.app).unwrap(), "a\nb한글");
+    s.keys("q:!vdev-no-such-cmd<CR>");
+    s.until("failure", |app| !app.running).await;
+    assert!(output(&s.app).unwrap_or(s.app.status.clone()).contains("vdev-no-such-cmd"));
+}
+
+#[tokio::test]
+async fn copied_curl_repeats_the_request() {
+    let shells: &[Option<&str>] = if cfg!(windows) { &[None, Some("powershell")] } else { &[None] };
+    let bodies =
+        [r#"it's "q" ’;$(x) `y` %20 \\ @z"#, r#"{"이름": "it's 한글 😀"}"#, "it's \"한글\"\r\n둘째 줄"];
+    let calls: Vec<_> =
+        bodies.iter().map(|b| format!("fetch('/echo?q=[1]', {{method: 'POST', body: {b:?}}})")).collect();
+    let mut s =
+        Session::open(&format!("<script>{}</script>", calls.join(".then(() => ") + &")".repeat(2))).await;
+    let count = |app: &App| {
+        app.network.entries().iter().filter(|r| r.url.ends_with("[1]") && r.finished.is_some()).count()
+    };
+    s.until("requests", |app| count(app) == 3).await;
+    s.keys("3gg/echo<CR>");
+    for body in bodies {
+        s.keys("yc");
+        let command = s.copied().await;
+        for name in shells {
+            let shell = Shell::detect(*name).unwrap();
+            let command = if name.is_some() { s.curl_for(&shell) } else { command.clone() };
+            let echoed = shell.run(&command, None, WAIT).await.unwrap();
+            let same =
+                |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap_or_else(|_| text.into());
+            assert_eq!(same(&echoed), same(body), "{command}");
+        }
+        s.keys("n");
+    }
+}
+
+#[tokio::test]
+async fn shows_response_details() {
+    let routes = vec![("/data", "application/json", br#"{"a":[1]}"#.to_vec())];
+    let (mut s, _) = Session::serve("<script>fetch('/data')</script>", routes).await;
+    s.until("request", |app| finished(app, "/data")).await;
+    s.keys("3/data<CR><CR>");
+    s.until("body", |app| output(app).is_some_and(|o| o.contains("\"a\": ["))).await;
+}
+
+#[tokio::test]
+async fn recovers_from_a_closed_tab() {
+    let mut s = Session::open("").await;
+    let other = s.chrome.tab("about:blank").await;
+    s.chrome.clone().close_tab(s.app.target.as_ref().unwrap().id.clone()).await;
+    s.until("closed", |app| app.target.is_none()).await;
+    assert!(s.app.status.contains(":tabs"), "{}", s.app.status);
+    s.keys(":tabs<CR>");
+    s.until("tabs", |app| matches!(app.popup, Some(Popup::Tabs { .. }))).await;
+    s.attach(other).await;
+    assert_eq!(s.js("1+1").await.unwrap(), "2");
+}
