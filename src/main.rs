@@ -1,9 +1,12 @@
+use std::io::stdout;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use vdev::app::{App, Effect, Msg, Outcome};
 use vdev::cdp::browser::{launch, list_targets};
@@ -83,8 +86,14 @@ async fn event_loop(
     effects.into_iter().for_each(|effect| runner.run(effect));
     let size = terminal.size()?;
     app.update(Msg::Resize(size.width, size.height));
+    let mut repaint = false;
     loop {
-        terminal.draw(|f| ui::draw(f, &app))?;
+        execute!(stdout(), BeginSynchronizedUpdate)?;
+        if repaint {
+            terminal.clear()?;
+        }
+        repaint = ui::has_unstable_width(terminal.draw(|f| ui::draw(f, &app))?.buffer);
+        execute!(stdout(), EndSynchronizedUpdate)?;
         let mut next = messages.recv().await;
         // 이벤트가 몰려도 한 번만 그리되, 화면이 오래 멈추지는 않게 한다.
         let mut budget = 1000;
@@ -133,9 +142,8 @@ fn read_batch() -> std::io::Result<Vec<Event>> {
 /// Windows에서는 crossterm이 이 모드를 해석하지 못해 붙여넣은 내용에 제어 문자가 섞이므로 켜지 않는다.
 fn set_bracketed_paste(on: bool) {
     use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
-    use ratatui::crossterm::execute;
     if cfg!(unix) {
-        let mut out = std::io::stdout();
+        let mut out = stdout();
         let _ = if on { execute!(out, EnableBracketedPaste) } else { execute!(out, DisableBracketedPaste) };
     }
 }

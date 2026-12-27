@@ -322,6 +322,17 @@ async fn saves_binary_bodies() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
+/// Chrome은 텍스트 본문을 이미 디코딩해서 준다. README에 적은 동작이다.
+#[tokio::test]
+async fn legacy_text_is_saved_as_utf8() {
+    let euc_kr = vec![0xc7, 0xd1, 0xb1, 0xdb];
+    let routes = vec![("/old", "text/plain; charset=euc-kr", euc_kr)];
+    let (mut s, _) = Session::serve("<script>fetch('/old').then(r => r.text())</script>", routes).await;
+    s.until("request", |app| finished(app, "/old")).await;
+    s.keys("3/old<CR>yy");
+    assert_eq!(s.copied().await, "한글");
+}
+
 #[tokio::test]
 async fn missing_body_is_reported() {
     let mut s = Session::open("").await;

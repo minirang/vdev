@@ -1,6 +1,7 @@
 //! `App`을 그린다. 상태는 바꾸지 않는다.
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -40,6 +41,15 @@ pub fn draw(f: &mut Frame, app: &App) {
             line(last - 1),
         );
     }
+}
+
+/// 터미널마다 폭을 다르게 계산하는 글자가 있는지. 이런 화면은 일부만 고쳐 그리면 글자가 남는다.
+pub fn has_unstable_width(buffer: &Buffer) -> bool {
+    buffer.content.iter().any(|cell| {
+        let mut chars = cell.symbol().chars();
+        let first = chars.next().unwrap_or(' ');
+        chars.next().is_some() || matches!(first, '\u{590}'..='\u{10ff}' | '\u{1f000}'..)
+    })
 }
 
 fn header(app: &App, width: usize) -> Line<'static> {
@@ -479,6 +489,15 @@ mod tests {
         assert!(lines[1].ends_with(" /글"), "{}", lines[1]);
         assert!(lines[2].ends_with(" http://localhost:30001/x"), "{}", lines[2]);
         assert!(lines[3].ends_with(" http://localhost:3000"), "{}", lines[3]);
+    }
+
+    #[test]
+    fn detects_unstable_widths() {
+        let check = |text: &str| has_unstable_width(&Buffer::with_lines([text]));
+        assert!(!check("› <h1>한글 漢字 é … ▸</h1>"));
+        for text in ["مرحبا", "👨‍👩‍👧", "🇰🇷", "e\u{301}", "ไทย"] {
+            assert!(check(text), "{text}");
+        }
     }
 
     #[test]

@@ -152,6 +152,22 @@ async fn drives_a_page_from_the_keyboard() {
     assert!(!parser.screen().alternate_screen() && !parser.screen().hide_cursor());
 }
 
+/// 결합 문자가 많은 글은 터미널마다 폭을 다르게 계산해서 다시 그릴 때 글자가 남기 쉽다.
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_views_leaves_no_residue() {
+    let arabic = "هذا النطاق مُخصص للاستخدام في أمثلة التوثيق دون الحاجة إلى إذن";
+    let (_chrome, tui) = open(&format!("<p>{arabic}</p><p>👨‍👩‍👧 ❤️ 🇰🇷 한글</p><p>x</p>")).await;
+    tui.keys("G");
+    tui.until("text", |s| s.contains("هذا"));
+    tui.keys("2");
+    tui.until("console", |s| s.contains("i를 눌러") || s.contains("favicon"));
+    std::thread::sleep(Duration::from_millis(300));
+    let screen = tui.screen();
+    let left: Vec<char> =
+        screen.chars().filter(|c| matches!(c, '\u{600}'..='\u{6ff}' | '\u{1f000}'..)).collect();
+    assert!(left.is_empty(), "{left:?}\n{screen}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pasted_newline_does_not_run_commands() {
     let dir = tempfile::tempdir().unwrap();
