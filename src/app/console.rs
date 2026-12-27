@@ -15,7 +15,7 @@ pub enum Level {
 pub struct ConsoleEntry {
     pub level: Level,
     pub text: String,
-    /// 복사할 때 전체 JSON을 가져올 객체. 일반 객체나 배열이 정확히 하나일 때만 있다.
+    /// 복사할 때 전체 JSON을 가져올 객체. JSON이나 HTML로 바꿀 수 있는 객체가 정확히 하나일 때만 있다.
     pub object_id: Option<String>,
     pub source: String,
 }
@@ -89,7 +89,7 @@ fn entry_from_exception(details: &Value) -> ConsoleEntry {
 fn only_object(args: &[&Value]) -> Option<String> {
     let mut objects = args.iter().filter(|a| a["type"] == "object" && a["objectId"].is_string());
     let object = objects.next().filter(|_| objects.next().is_none())?;
-    let plain = object["subtype"].is_null() || object["subtype"] == "array";
+    let plain = matches!(object["subtype"].as_str(), None | Some("array" | "map" | "set" | "node"));
     plain.then(|| object["objectId"].as_str().map(String::from))?
 }
 
@@ -169,6 +169,7 @@ fn format_preview(preview: &Value) -> String {
     let property = |p: &Value| match (p["type"].as_str(), p["value"].as_str().unwrap_or_default()) {
         (Some("string"), value) => format!("\"{value}\""),
         (Some("accessor"), _) => "(...)".into(),
+        (Some("function"), _) => "ƒ".into(),
         (_, value) => value.into(),
     };
     let named = |p: &Value| format!("{}: {}", p["name"].as_str().unwrap_or_default(), property(p));
@@ -245,7 +246,10 @@ mod tests {
         let mut node = object("b", json!({ "subtype": "node", "description": "div#app", "properties": [] }));
         node["subtype"] = "node".into();
         assert_eq!(call("log", json!([plain, plain])).unwrap().object_id, None);
-        assert_eq!(call("log", json!([node])).unwrap().object_id, None);
+        assert_eq!(call("log", json!([node])).unwrap().object_id.as_deref(), Some("b"));
+        let mut date = object("c", json!({ "subtype": "date", "description": "Thu", "properties": [] }));
+        date["subtype"] = "date".into();
+        assert_eq!(call("log", json!([date])).unwrap().object_id, None);
         assert_eq!(text(json!([node])), "div#app");
     }
 
@@ -260,6 +264,10 @@ mod tests {
             (
                 json!({ "description": "User", "properties": [{ "name": "id", "type": "accessor" }] }),
                 "User {id: (...)}",
+            ),
+            (
+                json!({ "description": "Object", "properties": [{ "name": "f", "type": "function", "value": "" }] }),
+                "{f: ƒ}",
             ),
             (
                 json!({ "subtype": "map", "description": "Map(1)", "properties": [],

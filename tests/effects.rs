@@ -122,7 +122,7 @@ impl Session {
     }
 
     fn curl_for(&self, shell: &Shell) -> String {
-        to_curl(self.app.network.entries().get(self.app.cursor()).unwrap(), shell.kind)
+        to_curl(self.app.network.entries().get(self.app.cursor()).unwrap(), shell.kind).unwrap()
     }
 
     fn labels(&self) -> Vec<&str> {
@@ -272,9 +272,37 @@ async fn copies_html_and_json() {
     s.keys("yy");
     let want = "{\n  \"a\": {\n    \"b\": [\n      1,\n      2,\n      {\n        \"c\": \"깊은 값\"\n      }\n    ]\n  }\n}";
     assert_eq!(s.copied().await, want);
-    s.js("window.loop = {}; loop.self = loop").await.unwrap();
+    s.js("window.loop = {n: 1n, m: new Map([[1, 'a']]), twice: [loop2 = {}, loop2]}; loop.self = loop")
+        .await
+        .unwrap();
     s.keys("yy");
-    assert!(s.copied().await.contains("self"), "falls back to the shown text");
+    let json: serde_json::Value = serde_json::from_str(&s.copied().await).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({ "n": "1n", "m": [[1, "a"]], "twice": [{}, {}], "self": "[Circular]" })
+    );
+    s.js("document.querySelector('b')").await.unwrap();
+    s.keys("yy");
+    assert_eq!(s.copied().await, "<b>b</b>");
+}
+
+#[tokio::test]
+async fn an_expired_object_is_not_exported_as_if_complete() {
+    let mut s = Session::open("").await;
+    s.js("({a: {b: 1}})").await.unwrap();
+    s.runner.run(Effect::Export {
+        item: ExportItem::RemoteJson { object_id: "gone".into(), fallback: "{a: Object}".into() },
+        to: Destination::Clipboard,
+    });
+    s.until("refusal", |app| app.status_is_error).await;
+    assert!(s.copied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn half_an_emoji_does_not_hang() {
+    let mut s = Session::open("").await;
+    assert_eq!(s.js("'a😀'[1]").await.unwrap(), "\u{fffd}");
+    s.js("({s: 'x'.repeat(50) + '😀'.repeat(60)})").await.unwrap();
 }
 
 #[tokio::test]

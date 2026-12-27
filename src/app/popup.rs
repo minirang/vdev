@@ -1,9 +1,13 @@
+use super::SearchState;
 use super::network::{Headers, RequestEntry, Status};
 use crate::cdp::browser::Target;
 use crate::text::{human_size, pretty_json, wrap};
 
 /// 한 번에 보여 줄 텍스트의 최대 크기. 전체 내용은 `:w`로 저장한다.
 const MAX_TEXT: usize = 1 << 20;
+
+/// 이보다 큰 JSON은 들여쓰지 않는다. 그동안 화면이 멈추기 때문이다.
+const MAX_JSON: usize = 2 << 20;
 
 pub enum Popup {
     Tabs { targets: Vec<Target>, cursor: usize },
@@ -33,11 +37,14 @@ pub struct Pager {
     pub text: String,
     pub lines: Vec<String>,
     pub scroll: usize,
+    pub search: Option<SearchState>,
+    /// 검색으로 찾은 줄.
+    pub hit: Option<usize>,
 }
 
 impl Pager {
     pub fn new(text: String, width: usize) -> Pager {
-        let mut pager = Pager { text, lines: Vec::new(), scroll: 0 };
+        let mut pager = Pager { text, lines: Vec::new(), scroll: 0, search: None, hit: None };
         pager.layout(width);
         pager
     }
@@ -50,10 +57,37 @@ impl Pager {
         }
     }
 
+    /// 다음이나 이전에 `query`가 든 줄로 간다. 없으면 `false`.
+    pub fn find(&mut self, query: &str, forward: bool, page: usize) -> bool {
+        let wanted = query.to_lowercase();
+        let lines = self.lines.iter().enumerate();
+        let hits: Vec<usize> =
+            lines.filter(|(_, l)| l.to_lowercase().contains(&wanted)).map(|(n, _)| n).collect();
+        let found = next_hit(&hits, self.hit, forward);
+        self.hit = found.map(|n| hits[n]);
+        self.search = found.map(|n| SearchState { query: query.into(), total: hits.len(), current: n + 1 });
+        if let Some(hit) = self.hit.filter(|hit| !(self.scroll..self.scroll + page).contains(hit)) {
+            self.scroll = hit.saturating_sub(page / 2);
+            self.scroll_by(0, page);
+        }
+        found.is_some()
+    }
+
     pub fn scroll_by(&mut self, delta: isize, page: usize) {
         let last = self.lines.len().saturating_sub(page);
         self.scroll = self.scroll.saturating_add_signed(delta).min(last);
     }
+}
+
+/// 정렬된 `hits`에서 `from` 다음이나 이전 항목의 순번. 끝에서는 반대편으로 돌아간다.
+pub fn next_hit(hits: &[usize], from: Option<usize>, forward: bool) -> Option<usize> {
+    let last = hits.len().checked_sub(1)?;
+    let next = match (from, forward) {
+        (Some(from), true) => hits.iter().position(|h| *h > from),
+        (Some(from), false) => hits.iter().rposition(|h| *h < from),
+        (None, _) => None,
+    };
+    Some(next.unwrap_or(if forward { 0 } else { last }))
 }
 
 /// 본문을 가져올 수 없는 요청이면 그 이유.
@@ -90,6 +124,7 @@ pub fn describe(request: &RequestEntry, body: &BodyState) -> String {
         BodyState::Ready(Err(error)) => format!("본문을 가져오지 못했습니다: {error}"),
         BodyState::Ready(Ok(body)) => match body.text() {
             Some("") => "(비어 있음)".into(),
+            Some(text) if text.len() > MAX_JSON => text.into(),
             Some(text) => pretty_json(text).unwrap_or_else(|| text.into()),
             None => format!("바이너리 {}바이트. :w 파일로 저장할 수 있습니다", body.bytes.len()),
         },

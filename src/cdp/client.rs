@@ -110,7 +110,7 @@ impl Client {
             let mut reason = "브라우저 연결이 끊어졌습니다";
             while let Some(Ok(message)) = stream.next().await {
                 let Message::Text(text) = message else { continue };
-                let Ok(mut message) = serde_json::from_str::<Value>(&text) else { continue };
+                let Some(mut message) = parse_message(&text) else { continue };
                 if let Some(id) = message["id"].as_u64() {
                     let reply = waiting.lock().as_mut().and_then(|p| p.remove(&id));
                     if let Some(reply) = reply {
@@ -169,5 +169,69 @@ impl Client {
 
     pub fn close(&self) {
         self.0.close();
+    }
+}
+
+/// 읽을 수 없는 응답은 오류 응답으로 바꾼다. 버리면 기다리는 쪽이 영원히 멈춘다.
+fn parse_message(text: &str) -> Option<Value> {
+    if let Ok(message) = serde_json::from_str(text) {
+        return Some(message);
+    }
+    if let Ok(message) = serde_json::from_str(&replace_lone_surrogates(text)) {
+        return Some(message);
+    }
+    let id: u64 = text.strip_prefix("{\"id\":")?.split(',').next()?.parse().ok()?;
+    Some(json!({ "id": id, "error": { "message": "브라우저의 응답을 해석하지 못했습니다" } }))
+}
+
+/// V8은 이모지가 반으로 잘린 문자열도 `\ud83d`처럼 보내지만 serde_json은 그런 JSON을 거부한다.
+fn replace_lone_surrogates(text: &str) -> String {
+    let unit = |at: usize| {
+        let hex = text.get(at..at + 6)?.strip_prefix("\\u")?;
+        u16::from_str_radix(hex, 16).ok()
+    };
+    let mut out = String::with_capacity(text.len());
+    let (mut done, mut at) = (0, 0);
+    while let Some(found) = text[at..].find('\\') {
+        at += found;
+        let length = match (unit(at), unit(at + 6)) {
+            (Some(0xd800..0xdc00), Some(0xdc00..0xe000)) => 12,
+            (Some(0xd800..0xe000), _) => {
+                out.push_str(&text[done..at]);
+                out.push_str("\\ufffd");
+                done = at + 6;
+                6
+            }
+            (Some(_), _) => 6,
+            (None, _) => 2,
+        };
+        at = text.floor_char_boundary(at + length);
+    }
+    out + &text[done..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repairs_half_emoji() {
+        let parse = |s: &str| parse_message(s).unwrap()["v"].as_str().unwrap().to_string();
+        assert_eq!(parse(r#"{"v":"a\ud83d"}"#), "a\u{fffd}");
+        assert_eq!(
+            parse(r#"{"v":"\ude00\ud83d\ude00\ud83dx\ud83d\ud83d\ude00"}"#),
+            "\u{fffd}😀\u{fffd}x\u{fffd}😀"
+        );
+        assert_eq!(parse(r#"{"v":"\\ud83d \ud83d"}"#), "\\ud83d \u{fffd}");
+        assert_eq!(parse(r#"{"v":"한\ud83d글"}"#), "한\u{fffd}글");
+    }
+
+    #[test]
+    fn unreadable_replies_still_answer() {
+        let deep = format!(r#"{{"id":7,"result":{}{}}}"#, "[".repeat(500), "]".repeat(500));
+        let message = parse_message(&deep).unwrap();
+        assert_eq!(message["id"], 7);
+        assert!(message["error"]["message"].is_string());
+        assert!(parse_message("garbage").is_none());
     }
 }

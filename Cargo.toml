@@ -2,6 +2,7 @@
 name = "vdev"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 description = "Vim-driven terminal DevTools for Chromium"
 
 [dependencies]

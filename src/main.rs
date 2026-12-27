@@ -104,8 +104,7 @@ async fn event_loop(
 fn read_input(tx: UnboundedSender<Msg>) {
     let mut burst = Burst::default();
     while let Ok(events) = read_batch() {
-        let keys = events.iter().filter(|e| matches!(e, Event::Key(_))).count();
-        let burst = burst.check(Instant::now(), keys);
+        let burst = burst.check_events(Instant::now(), &events);
         for event in events {
             let msg = match event {
                 Event::Key(key) => Msg::Key { key, burst },

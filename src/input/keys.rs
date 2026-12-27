@@ -31,6 +31,7 @@ pub enum Action {
     YankCurl,
     Escape,
     Interrupt,
+    Help,
 }
 
 /// Normal 모드의 키 해석기. `gg`, `yy`처럼 이어지는 키의 첫 글자를 기억한다.
@@ -91,6 +92,7 @@ impl Keys {
             (None, 'l') => Some(Action::Right),
             (None, 'G') => Some(Action::Bottom),
             (None, 'i') => Some(Action::Insert),
+            (None, '?') => Some(Action::Help),
             (None, ':') => Some(Action::Command),
             (None, '/') => Some(Action::Search),
             (None, 'n') => Some(Action::NextHit),

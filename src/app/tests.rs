@@ -427,6 +427,62 @@ fn reports_exports() {
     assert!(app.status.contains("실패") && app.status_is_error);
 }
 
+#[test]
+fn names_the_shell_of_a_copied_curl() {
+    let mut app = app();
+    done(&mut app, Outcome::Exported(Ok(Exported::CopiedCurl { shell: "pwsh" })));
+    assert!(app.status.contains("pwsh") && app.status.contains("curl"));
+}
+
+#[test]
+fn a_paste_in_normal_mode_does_not_quit() {
+    let mut app = app();
+    assert_eq!(press(&mut app, "q", true), []);
+    assert_eq!(press(&mut app, "q", false), [Effect::Quit]);
+}
+
+#[test]
+fn shows_help() {
+    let mut app = app();
+    for open in ["?", ":help<CR>"] {
+        keys(&mut app, open);
+        assert!(pager(&app).lines.iter().any(|l| l.contains("yc")));
+        keys(&mut app, "q");
+    }
+}
+
+#[test]
+fn searches_inside_popups() {
+    let mut app = app();
+    keys(&mut app, "2");
+    log(&mut app, &(0..100).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n"));
+    keys(&mut app, "<CR>/LINE 5<CR>");
+    let state = |app: &App| app.search().map(|s| (s.query.clone(), s.current, s.total));
+    assert_eq!(state(&app), Some(("LINE 5".into(), 1, 11)));
+    keys(&mut app, "n");
+    assert_eq!((state(&app).unwrap().1, pager(&app).hit), (2, Some(50)));
+    assert!((pager(&app).scroll..pager(&app).scroll + app.page()).contains(&50));
+    keys(&mut app, "NN");
+    assert_eq!(pager(&app).hit, Some(59));
+    keys(&mut app, "/nothing<CR>");
+    assert!(app.status_is_error && app.popup.is_some());
+    keys(&mut app, "q");
+    assert!(app.search().is_none(), "the list keeps its own search");
+}
+
+#[test]
+fn far_jumps_are_centered() {
+    let mut app = app();
+    keys(&mut app, "2");
+    for n in 0..200 {
+        log(&mut app, &format!("n{n}."));
+    }
+    keys(&mut app, "/n50.<CR>");
+    assert_eq!((app.cursor(), app.offset()), (50, 39));
+    keys(&mut app, "/n52.<CR>");
+    assert_eq!((app.cursor(), app.offset()), (52, 39), "no scrolling when it is already visible");
+}
+
 // --- 입력 기록과 실행 ---
 
 #[test]

@@ -17,13 +17,43 @@ use crate::cdp::browser::Target;
 use crate::cdp::client::CdpEvent;
 use crate::input::keys::{Action, Keys, View};
 use crate::input::line::{LineEdit, LineResult};
+use crate::text::readable_url;
 use console::{ConsoleEntry, Level, entry_from_event};
 use dom::{DomChange, DomTree, Fold, NodeId};
 use network::{NetworkLog, RequestEntry};
-use popup::{Body, BodyState, Pager, Popup, describe, missing_body};
+use popup::{Body, BodyState, Pager, Popup, describe, missing_body, next_hit};
 use ring::Ring;
 
 const BUSY: &str = "이전 입력을 실행하는 중입니다. Ctrl-c로 취소할 수 있습니다";
+
+const HELP: &str = "\
+어디서나
+  1 2 3, Tab       Elements, Console, Network 전환
+  j k, gg G        이동. Ctrl-d Ctrl-u는 반 페이지
+  /  n N           검색, 다음, 이전. 상세 화면 안에서도 동작
+  Enter            펼치기, 로그 전체 보기, 요청 상세
+  yy               복사 (HTML, 로그나 객체의 JSON, 응답 본문)
+  Esc, q           닫기, 종료
+
+Elements
+  h l              접기, 펼치기
+  ys               CSS 선택자 복사
+  /                텍스트, CSS 선택자, XPath로 검색
+
+Console
+  i                JS 입력. sh`명령`은 로컬 셸의 출력으로 바뀜
+  위아래 화살표    이전 입력
+  Ctrl-c           실행 취소
+
+Network
+  yc               curl 명령으로 복사
+
+명령
+  :w 파일          선택한 항목 저장. :w!는 덮어쓰기
+  :!명령           선택한 항목을 로컬 명령의 표준 입력으로 넘김
+  :tabs            다른 탭에 연결
+  :clear           현재 로그 지우기
+  :q               종료";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -80,6 +110,7 @@ pub enum Outcome {
 #[derive(Debug)]
 pub enum Exported {
     Copied { chars: usize },
+    CopiedCurl { shell: &'static str },
     Wrote { path: PathBuf, bytes: usize },
     Output(String),
 }
@@ -275,6 +306,9 @@ impl App {
     }
 
     pub fn search(&self) -> Option<&SearchState> {
+        if let Some(Popup::Request { pager, .. } | Popup::Output { pager }) = &self.popup {
+            return pager.search.as_ref();
+        }
         self.searches[self.view as usize].as_ref()
     }
 
@@ -321,7 +355,12 @@ impl App {
             self.notice("");
         }
         let effects = match self.mode {
-            Mode::Normal => self.keys.feed(key).map_or(vec![], |action| self.act(action)),
+            Mode::Normal => match self.keys.feed(key) {
+                // 붙여넣은 글자에 q가 들어 있어도 기록을 잃지 않게 한다.
+                Some(Action::Quit) if burst => vec![],
+                Some(action) => self.act(action),
+                None => vec![],
+            },
             _ => self.edit(key, burst),
         };
         self.offsets[self.view as usize] = self.offset();
@@ -454,6 +493,7 @@ impl App {
             "" => {}
             "q" | "q!" | "quit" => return vec![Effect::Quit],
             "tabs" => return vec![Effect::ListTabs],
+            "help" => self.show_output(HELP.into()),
             "w" | "w!" if argument.trim().is_empty() => {
                 self.error("파일 이름을 입력하세요. 예: :w page.html")
             }
@@ -471,7 +511,7 @@ impl App {
                 self.searches[self.view as usize] = None;
                 self.popup = None;
             }
-            _ => self.error(format!("알 수 없는 명령입니다: {name}")),
+            _ => self.error(format!("알 수 없는 명령입니다: {name}. :help로 목록을 볼 수 있습니다")),
         }
         vec![]
     }
@@ -516,6 +556,7 @@ impl App {
             Action::Open => return self.open(),
             Action::Insert if self.view == View::Console => self.enter_prompt(Mode::Insert),
             Action::Insert => return self.wrong_view("i", "Console"),
+            Action::Help => self.show_output(HELP.into()),
             Action::Command => self.enter_prompt(Mode::Command),
             Action::Search => self.enter_prompt(Mode::Search),
             Action::NextHit => self.jump(true),
@@ -555,6 +596,14 @@ impl App {
             }
             Action::Command => {
                 self.enter_prompt(Mode::Command);
+                return vec![];
+            }
+            Action::Search if !matches!(self.popup, Some(Popup::Tabs { .. })) => {
+                self.enter_prompt(Mode::Search);
+                return vec![];
+            }
+            Action::NextHit | Action::PrevHit => {
+                self.jump(action == Action::NextHit);
                 return vec![];
             }
             Action::Yank => return self.export(Destination::Clipboard),
@@ -676,6 +725,10 @@ impl App {
             self.jump(true);
             return vec![];
         }
+        if self.popup.is_some() {
+            self.jump_in_popup(query, true);
+            return vec![];
+        }
         if self.view == View::Elements {
             self.notice(format!("찾는 중: {query}"));
             self.search_is_stale = false;
@@ -691,6 +744,9 @@ impl App {
             self.error("검색어가 없습니다. /로 검색하세요");
             return;
         };
+        if self.popup.is_some() {
+            return self.jump_in_popup(&state.query, forward);
+        }
         if self.view == View::Elements {
             self.hits.retain(|id| self.dom.contains(*id));
             state.total = self.hits.len();
@@ -701,16 +757,12 @@ impl App {
             }
         } else {
             let hits = self.log_hits(&state.query);
-            let cursor = self.cursor();
-            let next = match forward {
-                true => hits.iter().position(|h| *h > cursor).or((!hits.is_empty()).then_some(0)),
-                false => hits.iter().rposition(|h| *h < cursor).or(hits.len().checked_sub(1)),
-            };
             state.total = hits.len();
-            if let Some(next) = next {
+            if let Some(next) = next_hit(&hits, Some(self.cursor()), forward) {
                 state.current = next + 1;
                 self.cursors[self.view as usize] = hits[next];
                 self.following[self.view as usize] = false;
+                self.center();
             }
         }
         if state.total == 0 {
@@ -724,6 +776,27 @@ impl App {
     fn select_hit(&mut self, node: NodeId) {
         self.dom.reveal(node);
         self.dom.selected = node;
+        if self.view == View::Elements {
+            self.center();
+        }
+    }
+
+    /// 커서가 화면 밖으로 나갔으면 가운데로 오게 한다.
+    fn center(&mut self) {
+        let (cursor, page) = (self.cursor(), self.page());
+        let offset = &mut self.offsets[self.view as usize];
+        if !(*offset..*offset + page).contains(&cursor) {
+            *offset = cursor.saturating_sub(page / 2);
+        }
+    }
+
+    fn jump_in_popup(&mut self, query: &str, forward: bool) {
+        let page = self.page();
+        if let Some(Popup::Request { pager, .. } | Popup::Output { pager }) = &mut self.popup
+            && !pager.find(query, forward, page)
+        {
+            self.error(format!("찾을 수 없습니다: {query}"));
+        }
     }
 
     fn log_hits(&self, query: &str) -> Vec<usize> {
@@ -736,7 +809,7 @@ impl App {
             _ => {
                 let row = |r: &RequestEntry| {
                     let status = r.http_status.map(|s| s.to_string()).unwrap_or_default();
-                    format!("{} {status} {} {}", r.method, r.kind, r.url)
+                    format!("{} {status} {} {} {}", r.method, r.kind, r.url, readable_url(&r.url))
                 };
                 self.network.entries().iter().map(|r| matches(row(r))).collect()
             }
@@ -874,7 +947,9 @@ impl App {
     fn on_outcome(&mut self, outcome: Outcome) -> Vec<Effect> {
         match outcome {
             Outcome::Attached(target) => {
-                self.notice(format!("연결했습니다: {}", target.title));
+                let name =
+                    if target.title.is_empty() { readable_url(&target.url) } else { target.title.clone() };
+                self.notice(format!("연결했습니다: {name}  (?로 도움말)"));
                 self.target = Some(target);
                 return vec![Effect::LoadDocument];
             }
@@ -921,6 +996,9 @@ impl App {
             }
             Outcome::Exported(Ok(Exported::Copied { chars })) => {
                 self.notice(format!("{chars}자를 복사했습니다"))
+            }
+            Outcome::Exported(Ok(Exported::CopiedCurl { shell })) => {
+                self.notice(format!("{shell}에서 실행할 curl 명령을 복사했습니다"));
             }
             Outcome::Exported(Ok(Exported::Wrote { path, bytes })) => {
                 self.notice(format!("{}에 {bytes}바이트를 썼습니다", path.display()));

@@ -156,14 +156,20 @@ fn headers(json: &Value) -> Headers {
     pairs.map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().into())).collect()
 }
 
-pub fn to_curl(request: &RequestEntry, shell: ShellKind) -> String {
+/// 제어 문자가 든 요청은 거절한다. 붙여넣는 순간 터미널이 키 입력으로 해석할 수 있다.
+pub fn to_curl(request: &RequestEntry, shell: ShellKind) -> Result<String, String> {
+    let headers = request.request_headers.iter().flat_map(|(name, value)| [name, value]);
+    let mut parts = headers.chain(&request.post_data).chain([&request.url, &request.method]);
+    if parts.any(|p| p.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))) {
+        return Err("요청에 제어 문자가 들어 있어서 curl 명령으로 만들 수 없습니다".into());
+    }
     let quote = |s: &str| match shell {
         // 5.1은 외부 프로그램에 넘기는 큰따옴표를 이스케이프하지 않는다.
         ShellKind::WindowsPowerShell => shell.quote(&escape_quotes(s)),
         _ => shell.quote(s),
     };
     // Windows PowerShell의 curl은 Invoke-WebRequest의 별칭이다.
-    let program = if cfg!(windows) && shell != ShellKind::Posix { "curl.exe" } else { "curl" };
+    let program = if cfg!(windows) && shell.is_powershell() { "curl.exe" } else { "curl" };
     let mut out = format!("{program} {} --compressed --globoff", quote(&request.url));
     match request.method.as_str() {
         "GET" => {}
@@ -180,22 +186,22 @@ pub fn to_curl(request: &RequestEntry, shell: ShellKind) -> String {
         let header = if value.is_empty() { format!("{name};") } else { format!("{name}: {value}") };
         out.push_str(&format!(" -H {}", quote(&header)));
     }
-    let Some(body) = &request.post_data else { return out };
+    let Some(body) = &request.post_data else { return Ok(out) };
     // Windows의 curl.exe는 인자를 시스템 코드페이지로 바꿔 읽어서 한글이 깨진다.
     if cfg!(windows) && !body.is_ascii() {
         if serde_json::from_str::<Value>(body).is_err() {
             let body = shell.quote(body);
             let input = match shell {
-                ShellKind::Posix => format!("printf %s {body}"),
+                _ if !shell.is_powershell() => format!("printf %s {body}"),
                 _ => format!("$OutputEncoding=[Text.UTF8Encoding]::new($false); {body}"),
             };
-            return format!("{input} | {out} --data-binary '@-'");
+            return Ok(format!("{input} | {out} --data-binary '@-'"));
         }
         out.push_str(&format!(" --data-raw {}", quote(&escape_non_ascii(body))));
     } else {
         out.push_str(&format!(" --data-raw {}", quote(body)));
     }
-    out
+    Ok(out)
 }
 
 /// JSON에서 ASCII가 아닌 글자는 문자열 안에만 있으므로 `\uXXXX`로 바꿔도 뜻이 같다.
@@ -212,6 +218,7 @@ fn escape_non_ascii(json: &str) -> String {
 }
 
 /// 큰따옴표와 그 앞에 이어진 역슬래시를 C 런타임 규칙대로 이스케이프한다.
+/// 공백이 있으면 5.1이 전체를 큰따옴표로 감싸므로, 끝의 역슬래시가 그 따옴표를 삼키지 않게 한다.
 fn escape_quotes(s: &str) -> String {
     let mut out = String::new();
     let mut backslashes = 0;
@@ -221,6 +228,9 @@ fn escape_quotes(s: &str) -> String {
         }
         backslashes = if c == '\\' { backslashes + 1 } else { 0 };
         out.push(c);
+    }
+    if s.contains(char::is_whitespace) {
+        out.push_str(&"\\".repeat(backslashes));
     }
     out
 }
@@ -325,46 +335,64 @@ mod tests {
     #[test]
     fn curl_posix() {
         assert_eq!(
-            to_curl(&post("it's @a"), ShellKind::Posix),
+            to_curl(&post("it's @a"), ShellKind::Posix).unwrap(),
             "curl 'http://a/[x]?q='\\''' --compressed --globoff -X POST -H 'X-A: 1' -H 'X-Empty;' --data-raw 'it'\\''s @a'"
         );
         let mut head = post("");
         (head.method, head.post_data) = ("HEAD".into(), None);
-        let command = to_curl(&head, ShellKind::Posix);
+        let command = to_curl(&head, ShellKind::Posix).unwrap();
         assert!(command.contains(" --head ") && !command.contains("-X"), "{command}");
         head.method = "GET".into();
-        assert!(!to_curl(&head, ShellKind::Posix).contains("-X"));
+        assert!(!to_curl(&head, ShellKind::Posix).unwrap().contains("-X"));
     }
 
     /// Windows의 curl.exe는 인자를 시스템 코드페이지로 바꿔 읽는다.
     #[cfg(windows)]
     #[test]
     fn curl_keeps_korean_bodies() {
-        let command = to_curl(&post(r#"{"a":"한 😀"}"#), ShellKind::Pwsh);
+        let command = to_curl(&post(r#"{"a":"한 😀"}"#), ShellKind::Pwsh).unwrap();
         assert!(command.ends_with(r#"--data-raw '{"a":"\ud55c \ud83d\ude00"}'"#), "{command}");
-        let command = to_curl(&post("it's 한글"), ShellKind::Posix);
+        let command = to_curl(&post("it's 한글"), ShellKind::Posix).unwrap();
         assert!(command.starts_with(r"printf %s 'it'\''s 한글' | curl '"), "{command}");
         assert!(command.ends_with(" --data-binary '@-'"), "{command}");
-        let command = to_curl(&post("\"한글\" x"), ShellKind::WindowsPowerShell);
+        let command = to_curl(&post("\"한글\" x"), ShellKind::WindowsPowerShell).unwrap();
         let start = "$OutputEncoding=[Text.UTF8Encoding]::new($false); '\"한글\" x' | curl.exe '";
         assert!(command.starts_with(start), "{command}");
+    }
+
+    #[test]
+    fn curl_doubles_trailing_backslashes_for_powershell_5() {
+        let mut request = post(r"a b\\");
+        request.request_headers = vec![("X-A".into(), r"a\".into())];
+        let command = to_curl(&request, ShellKind::WindowsPowerShell).unwrap();
+        assert!(command.contains(r"-H 'X-A: a\\' --data-raw 'a b\\\\'"), "{command}");
+        request.post_data = Some(r"ab\".into());
+        assert!(to_curl(&request, ShellKind::WindowsPowerShell).unwrap().ends_with(r"'ab\'"));
+    }
+
+    #[test]
+    fn curl_refuses_control_characters() {
+        for hostile in ["a\x03b", "a\x1b[201~b", "a\u{9b}b", "a\0"] {
+            assert!(to_curl(&post(hostile), ShellKind::Posix).is_err(), "{hostile:?}");
+        }
+        assert!(to_curl(&post("a\r\n\tb"), ShellKind::Posix).is_ok());
     }
 
     #[test]
     fn curl_quotes_hostile_methods() {
         let mut request = post("");
         request.method = "`id`|x'".into();
-        let command = to_curl(&request, ShellKind::Posix);
+        let command = to_curl(&request, ShellKind::Posix).unwrap();
         assert!(command.contains(r" -X '`id`|x'\''' "), "{command}");
     }
 
     #[test]
     fn curl_powershell() {
         let program = if cfg!(windows) { "curl.exe" } else { "curl" };
-        let command = to_curl(&post("it's ;calc \\\"q\""), ShellKind::Pwsh);
+        let command = to_curl(&post("it's ;calc \\\"q\""), ShellKind::Pwsh).unwrap();
         assert!(command.starts_with(&format!("{program} 'http://a/[x]?q=''' ")), "{command}");
         assert!(command.ends_with("--data-raw 'it''s ;calc \\\"q\"'"), "{command}");
-        let command = to_curl(&post("\\\"q\" \\"), ShellKind::WindowsPowerShell);
-        assert!(command.ends_with("--data-raw '\\\\\\\"q\\\" \\'"), "{command}");
+        let command = to_curl(&post("\\\"q\" \\"), ShellKind::WindowsPowerShell).unwrap();
+        assert!(command.ends_with("--data-raw '\\\\\\\"q\\\" \\\\'"), "{command}");
     }
 }

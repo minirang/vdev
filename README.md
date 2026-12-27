@@ -30,7 +30,7 @@ vdev
 |---|---|
 | `--port 9222` | 원격 디버깅 포트 |
 | `--launch [URL]` | 브라우저를 함께 실행. 이미 떠 있으면 URL만 새 탭으로 엶 |
-| `--shell NAME` | 로컬 명령에 쓸 셸. 기본값은 Windows에서 `pwsh`(없으면 `powershell`), Unix에서 `$SHELL` |
+| `--shell NAME` | 로컬 명령에 쓸 셸. 기본값은 Windows에서 `pwsh`(없으면 `powershell`), Unix에서 `$SHELL`. `bash`, `zsh`, `fish`, `pwsh`, `powershell`을 지원하고 `cmd`는 지원하지 않음 |
 
 > 원격 디버깅 포트가 열려 있는 동안에는 이 PC의 다른 프로그램도 그 브라우저를 조종할 수 있습니다. 전용 프로필에는 개발에 필요한 계정만 로그인하세요.
 
@@ -40,16 +40,17 @@ vdev
 |---|---|
 | `1` `2` `3`, `Tab` | 뷰 전환 |
 | `j` `k`, `gg` `G`, `Ctrl-d` `Ctrl-u` | 이동 |
-| `/`, `n` `N` | 검색. Elements에서는 텍스트, CSS 선택자, XPath를 모두 받음 |
+| `/`, `n` `N` | 검색. Elements에서는 텍스트, CSS 선택자, XPath를 모두 받고, 상세 화면 안에서도 동작 |
 | `yy` | 복사 (HTML, 로그나 객체의 JSON, 응답 본문) |
 | `Enter` | 펼치기, 로그 전체 보기, 요청 상세 |
 | `Esc`, `q` | 닫기, 종료 |
+| `?` | 도움말 |
 
 | 뷰별 | |
 |---|---|
 | Elements | `h` `l` 접기와 펼치기, `ys` CSS 선택자 복사 |
 | Console | `i` JS 입력, 입력 중 `↑` `↓` 이전 입력, `Ctrl-c` 실행 취소 |
-| Network | `yc` curl 명령으로 복사 |
+| Network | `yc` curl 명령으로 복사. 지금 쓰는 셸의 따옴표 규칙을 따르므로 다른 셸(특히 `cmd`)에는 붙여넣지 마세요 |
 
 | 명령 | |
 |---|---|

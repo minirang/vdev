@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +25,21 @@ pub type CopyFn = Box<dyn FnMut(String) -> Result<(), String> + Send>;
 
 const MAX_HITS: u64 = 1000;
 
+/// 노드는 HTML로, 나머지는 JSON으로 바꾼다. JSON에 없는 BigInt, Map, Set과 순환 참조도 다룬다.
+const SERIALIZE: &str = r#"function () {
+    if (this instanceof Node) return this.outerHTML ?? this.textContent;
+    const path = [];
+    return JSON.stringify(this, function (key, value) {
+        if (typeof value === "bigint") return value + "n";
+        if (value === null || typeof value !== "object") return value;
+        while (path.length && path.at(-1).out !== this) path.pop();
+        if (path.some(p => p.value === value)) return "[Circular]";
+        const out = value instanceof Map || value instanceof Set ? [...value] : value;
+        path.push({ value, out });
+        return out;
+    }, 2);
+}"#;
+
 /// 연결 하나가 보내는 메시지에 번호를 붙인다.
 #[derive(Clone)]
 struct Reporter {
@@ -41,6 +57,8 @@ impl Reporter {
 struct Running {
     task: JoinHandle<()>,
     cancelled: fn(String) -> Outcome,
+    /// 사용자의 JS가 페이지에서 실행 중인지.
+    in_page: Arc<AtomicBool>,
 }
 
 pub struct Runner {
@@ -104,10 +122,13 @@ impl Runner {
             }
             Effect::Eval(source) => {
                 let (client, shell) = (self.client(), self.shell.clone());
+                let in_page = Arc::new(AtomicBool::new(false));
+                let started = in_page.clone();
                 let task = tokio::spawn(async move {
-                    reporter.send(Outcome::Evaluated(evaluate(client, &shell, &source).await));
+                    reporter.send(Outcome::Evaluated(evaluate(client, &shell, &source, &started).await));
                 });
-                self.running = Some(Running { task, cancelled: |reason| Outcome::Evaluated(Err(reason)) });
+                self.running =
+                    Some(Running { task, cancelled: |reason| Outcome::Evaluated(Err(reason)), in_page });
             }
             Effect::Cancel => self.cancel(),
             Effect::FetchBody { serial, id } => {
@@ -125,12 +146,26 @@ impl Runner {
                     };
                     reporter.send(Outcome::Piped(result.await));
                 });
-                self.running = Some(Running { task, cancelled: |reason| Outcome::Piped(Err(reason)) });
+                self.running = Some(Running {
+                    task,
+                    cancelled: |reason| Outcome::Piped(Err(reason)),
+                    in_page: Arc::default(),
+                });
             }
             Effect::Export { item, to } => {
                 let (client, shell, copy) = (self.client(), self.shell.clone(), self.copy.clone());
                 tokio::spawn(async move {
-                    let result = async { deliver(resolve(client, &shell, item).await?, to, &copy) };
+                    let result = async {
+                        let curl = matches!(item, ExportItem::Curl(_)) && to == Destination::Clipboard;
+                        let done = match (resolve(client, &shell, item.clone()).await, item) {
+                            // 화면에 보여 줄 때만 줄여 쓴 내용으로 대신한다. 저장하거나 복사하면 완전한 데이터로 오해한다.
+                            (Err(_), ExportItem::RemoteJson { fallback, .. }) if to == Destination::Popup => {
+                                Exported::Output(fallback)
+                            }
+                            (content, _) => deliver(content?, to, &copy)?,
+                        };
+                        Ok(if curl { Exported::CopiedCurl { shell: shell.kind.name() } } else { done })
+                    };
                     reporter.send(Outcome::Exported(result.await));
                 });
             }
@@ -185,7 +220,7 @@ impl Runner {
         let Some(running) = self.running.take().filter(|r| !r.task.is_finished()) else { return };
         running.task.abort();
         self.reporter.send((running.cancelled)("취소했습니다".into()));
-        if let Some(client) = self.client() {
+        if let Some(client) = self.client().filter(|_| running.in_page.load(Ordering::SeqCst)) {
             tokio::spawn(async move {
                 // terminateExecution은 실행 중인 JS가 없으면 다음에 실행될 페이지 코드를 죽인다.
                 // 그래서 페이지가 응답하지 않을 때만 보낸다.
@@ -258,7 +293,12 @@ async fn search_once(client: &Client, query: &str) -> Result<Vec<NodeId>, CdpErr
     Ok(nodes)
 }
 
-async fn evaluate(client: Option<Client>, shell: &Shell, source: &str) -> Result<ConsoleEntry, String> {
+async fn evaluate(
+    client: Option<Client>,
+    shell: &Shell,
+    source: &str,
+    in_page: &AtomicBool,
+) -> Result<ConsoleEntry, String> {
     let client = client.ok_or_else(|| CdpError::Closed.to_string())?;
     let mut expression = expand(shell, source, SHELL_TIMEOUT).await?;
     // `{a: 1}`을 블록이 아니라 객체로 읽는다.
@@ -271,6 +311,7 @@ async fn evaluate(client: Option<Client>, shell: &Shell, source: &str) -> Result
     }
     let params = json!({ "expression": expression, "replMode": true, "generatePreview": true,
         "userGesture": true, "includeCommandLineAPI": true });
+    in_page.store(true, Ordering::SeqCst);
     let response = client.send("Runtime.evaluate", params).await.map_err(|e| e.to_string())?;
     Ok(entry_from_evaluate(&response))
 }
@@ -300,13 +341,14 @@ async fn resolve(client: Option<Client>, shell: &Shell, item: ExportItem) -> Res
             let result = call("DOM.getOuterHTML", json!({ "nodeId": node })).await?;
             Ok(result["outerHTML"].as_str().unwrap_or_default().into())
         }
-        ExportItem::RemoteJson { object_id, fallback } => {
-            let function = "function () { return JSON.stringify(this, null, 2) }";
+        ExportItem::RemoteJson { object_id, .. } => {
             let params =
-                json!({ "objectId": object_id, "functionDeclaration": function, "returnByValue": true });
-            let result = call("Runtime.callFunctionOn", params).await.unwrap_or_default();
+                json!({ "objectId": object_id, "functionDeclaration": SERIALIZE, "returnByValue": true });
+            let result = call("Runtime.callFunctionOn", params).await;
+            let result =
+                result.map_err(|_| "객체가 더 이상 페이지에 없어서 전체 내용을 가져올 수 없습니다")?;
             let json = result["result"]["value"].as_str().filter(|_| result["exceptionDetails"].is_null());
-            Ok(json.unwrap_or(&fallback).into())
+            Ok(json.ok_or("이 객체는 JSON으로 바꿀 수 없습니다")?.into())
         }
         ExportItem::Body(id) => {
             let result = call("Network.getResponseBody", json!({ "requestId": id })).await;
@@ -319,7 +361,7 @@ async fn resolve(client: Option<Client>, shell: &Shell, item: ExportItem) -> Res
                 let result = result.map_err(|e| format!("요청 본문을 가져오지 못했습니다: {e}"))?;
                 request.post_data = result["postData"].as_str().map(String::from);
             }
-            Ok(to_curl(&request, shell.kind).into())
+            Ok(to_curl(&request, shell.kind)?.into())
         }
     }
 }

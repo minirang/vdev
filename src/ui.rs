@@ -12,7 +12,7 @@ use crate::app::network::{RequestEntry, Status};
 use crate::app::popup::Popup;
 use crate::app::{App, Mode};
 use crate::input::keys::View;
-use crate::text::{clean, human_size};
+use crate::text::{clean, human_size, readable_url};
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
@@ -56,7 +56,7 @@ fn header(app: &App, width: usize) -> Line<'static> {
             let shown = (pager.scroll + app.page()).min(pager.lines.len());
             (format!("Esc로 닫기  {shown}/{}줄", pager.lines.len()), Style::new().yellow())
         }
-        (None, Some(target)) => (target.url.clone(), Style::new().cyan()),
+        (None, Some(target)) => (readable_url(&target.url), Style::new().cyan()),
         (None, None) => ("연결 안 됨".into(), Style::new().red()),
     };
     split(spans, Span::styled(right, style), width)
@@ -71,7 +71,15 @@ fn status(app: &App, width: usize) -> Line<'static> {
     }
     let right = match (app.pending_key(), app.search()) {
         (Some(key), _) => key.to_string(),
-        (None, Some(search)) => format!("/{}  {}/{}", search.query, search.current, search.total),
+        (None, Some(search)) => {
+            // DOM 검색은 앞에서부터 1000개까지만 가져온다.
+            let more = if app.popup.is_none() && app.view == View::Elements && search.total == 1000 {
+                "+"
+            } else {
+                ""
+            };
+            format!("/{}  {}/{}{more}", search.query, search.current, search.total)
+        }
         (None, None) => return Line::from(spans),
     };
     split(spans, Span::raw(right), width)
@@ -117,10 +125,11 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
             return targets.iter().enumerate().skip(top).take(height).map(row).collect();
         }
         Some(Popup::Request { pager, .. } | Popup::Output { pager }) => {
-            let style =
-                |line: &str| if line.starts_with("── ") { Style::new().cyan() } else { Style::new() };
-            let lines = pager.lines.iter().skip(pager.scroll).take(height);
-            return lines.map(|l| Line::styled(l.clone(), style(l))).collect();
+            let row = |(n, line): (usize, &String)| {
+                let style = if line.starts_with("── ") { Style::new().cyan() } else { Style::new() };
+                Line::styled(line.clone(), if pager.hit == Some(n) { style.reversed() } else { style })
+            };
+            return pager.lines.iter().enumerate().skip(pager.scroll).take(height).map(row).collect();
         }
         None => {}
     }
@@ -142,7 +151,8 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         }
         View::Network => {
             let entries = app.network.entries().iter().skip(offset).take(height).enumerate();
-            entries.map(|(n, r)| numbered(n, request(r, width))).collect()
+            let page = app.target.as_ref().map_or("", |t| origin(&t.url));
+            entries.map(|(n, r)| numbered(n, request(r, page, width))).collect()
         }
     };
     if !lines.is_empty() {
@@ -214,7 +224,14 @@ fn console(entry: &ConsoleEntry, width: usize) -> Vec<Span<'static>> {
     vec![Span::styled(mark, style), Span::styled(text, style), Span::raw(gap), source.dim()]
 }
 
-fn request(r: &RequestEntry, width: usize) -> Vec<Span<'static>> {
+/// `scheme://host:port` 부분. 그런 형태가 아니면 빈 문자열.
+fn origin(url: &str) -> &str {
+    let Some(host) = url.find("://").map(|n| n + 3) else { return "" };
+    &url[..url[host..].find(['/', '?', '#']).map_or(url.len(), |n| host + n)]
+}
+
+/// `page`와 출처가 같은 요청은 경로만 보여 준다.
+fn request(r: &RequestEntry, page: &str, width: usize) -> Vec<Span<'static>> {
     let (status, color) = match (&r.state, r.http_status) {
         (Status::Failed(_), _) => ("ERR".into(), Color::Red),
         (_, None) => ("...".into(), Color::DarkGray),
@@ -230,7 +247,8 @@ fn request(r: &RequestEntry, width: usize) -> Vec<Span<'static>> {
     let size = r.size.map_or("-".into(), human_size);
     let time = r.millis().map_or("-".into(), |ms| format!("{ms} ms"));
     let facts = format!(" {:<7} {:<10} {size:>9} {time:>9}  ", fit(&r.method, 7), fit(&r.kind, 10));
-    let url = fit(&r.url, width.saturating_sub(facts.width() + 3));
+    let path = r.url.strip_prefix(page).filter(|p| !page.is_empty() && p.starts_with('/'));
+    let url = fit(&readable_url(path.unwrap_or(&r.url)), width.saturating_sub(facts.width() + 3));
     vec![Span::styled(format!("{status:<3}"), color), Span::raw(facts).dim(), Span::raw(url)]
 }
 
@@ -440,6 +458,27 @@ mod tests {
         assert!(cursor.unwrap().x < 40);
         app.update(Msg::Paste("x\ny".into()));
         assert!(screen(&app)[22].contains("Enter"), "the hint shows above the prompt");
+    }
+
+    #[test]
+    fn urls_are_readable() {
+        let mut app = open(vec![]);
+        event(
+            &mut app,
+            "Page.frameNavigated",
+            json!({ "frame": { "url": "http://localhost:3000/%ED%95%9C" } }),
+        );
+        for url in ["http://localhost:3000/%EA%B8%80", "http://localhost:30001/x", "http://localhost:3000"] {
+            let request = json!({ "url": url, "method": "GET", "headers": {} });
+            let params = json!({ "requestId": url, "timestamp": 1.0, "type": "Fetch", "request": request });
+            event(&mut app, "Network.requestWillBeSent", params);
+        }
+        keys(&mut app, "3");
+        let lines = screen(&app);
+        assert!(lines[0].ends_with("http://localhost:3000/한"), "{}", lines[0]);
+        assert!(lines[1].ends_with(" /글"), "{}", lines[1]);
+        assert!(lines[2].ends_with(" http://localhost:30001/x"), "{}", lines[2]);
+        assert!(lines[3].ends_with(" http://localhost:3000"), "{}", lines[3]);
     }
 
     #[test]

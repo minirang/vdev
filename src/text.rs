@@ -93,6 +93,31 @@ pub fn pretty_json(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// 퍼센트 인코딩된 한글 등을 읽을 수 있게 바꾼다. `%20`, `%2F`처럼 뜻이 달라질 수 있는 ASCII는 둔다.
+pub fn readable_url(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let byte =
+            |s: &str| u8::from_str_radix(s.strip_prefix('%')?.get(..2)?, 16).ok().filter(|b| *b >= 0x80);
+        let bytes: Vec<u8> = (0..4).map_while(|n| byte(rest.get(n * 3..)?)).collect();
+        let decoded = bytes.utf8_chunks().next().and_then(|chunk| chunk.valid().chars().next());
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[c.len_utf8() * 3..];
+            }
+            None => {
+                out.push('%');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out + rest
+}
+
 pub fn human_size(bytes: u64) -> String {
     match bytes {
         0..1000 => format!("{bytes} B"),
@@ -108,6 +133,13 @@ mod tests {
     #[test]
     fn cleans_control_characters() {
         assert_eq!(clean("a\tb\r\nc\x1b[2J\x07한글\u{202e}"), "a  b⏎c�[2J�한글�");
+    }
+
+    #[test]
+    fn decodes_only_readable_url_parts() {
+        assert_eq!(readable_url("http://a/%ED%95%9C%EA%B8%80?q=%20%2F%26"), "http://a/한글?q=%20%2F%26");
+        assert_eq!(readable_url("http://a/%C7%D1%zz%E"), "http://a/%C7%D1%zz%E");
+        assert_eq!(readable_url("http://a/한%ED%95%9C"), "http://a/한한");
     }
 
     #[test]
