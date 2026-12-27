@@ -7,6 +7,7 @@ use anyhow::{Context, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
+use super::kill::KillTree;
 use super::template::{Segment, js_string_literal, parse};
 
 pub const SHELL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,11 +50,13 @@ impl fmt::Display for ShellError {
 impl Shell {
     pub fn detect(name: Option<&str>) -> anyhow::Result<Shell> {
         let program = match name {
-            Some(name) => find(name).with_context(|| format!("셸을 찾을 수 없습니다: {name}"))?,
-            None if cfg!(windows) => {
-                find("pwsh").or_else(|| find("powershell")).context("PowerShell을 찾을 수 없습니다")?
+            Some(name) => find_program(name).with_context(|| format!("셸을 찾을 수 없습니다: {name}"))?,
+            None if cfg!(windows) => find_program("pwsh")
+                .or_else(|| find_program("powershell"))
+                .context("PowerShell을 찾을 수 없습니다")?,
+            None => {
+                std::env::var("SHELL").ok().and_then(|s| find_program(&s)).unwrap_or_else(|| "/bin/sh".into())
             }
-            None => std::env::var("SHELL").ok().and_then(|s| find(&s)).unwrap_or_else(|| "/bin/sh".into()),
         };
         let stem = program.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
         let kind = match stem.as_str() {
@@ -87,11 +90,11 @@ impl Shell {
 
         let io_error = |e: std::io::Error| ShellError::Spawn(e.to_string());
         let mut child = cmd.spawn().map_err(io_error)?;
-        let mut tree = KillTree(child.id());
+        let mut tree = KillTree::new(&child);
         let result = tokio::time::timeout(timeout, collect(&mut child, stdin)).await;
         let (stdout, stderr) = result.map_err(|_| ShellError::TimedOut)??;
         let status = child.wait().await.map_err(io_error)?;
-        tree.0 = None;
+        tree.disarm();
 
         let decode = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
         if status.success() {
@@ -175,7 +178,7 @@ pub async fn expand(shell: &Shell, src: &str, timeout: Duration) -> Result<Strin
     Ok(out)
 }
 
-fn find(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     // WindowsApps의 실행 별칭은 일반 metadata 조회가 실패한다.
     let is_file = |p: &Path| p.symlink_metadata().is_ok_and(|m| !m.is_dir());
     let names = if cfg!(windows) && Path::new(name).extension().is_none() {
@@ -196,40 +199,13 @@ fn find(name: &str) -> Option<PathBuf> {
 /// TUI가 쓰는 콘솔과 분리한다. 같은 콘솔을 쓰면 자식이 코드페이지를 바꾸거나 화면을 망칠 수 있다.
 #[cfg(windows)]
 fn isolate(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(unix)]
 fn isolate(cmd: &mut Command) {
     cmd.process_group(0);
-}
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-struct KillTree(Option<u32>);
-
-impl Drop for KillTree {
-    #[cfg(windows)]
-    fn drop(&mut self) {
-        use std::os::windows::process::CommandExt;
-        if let Some(pid) = self.0 {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-    }
-
-    #[cfg(unix)]
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
-        }
-    }
 }
 
 #[cfg(test)]
@@ -253,24 +229,37 @@ mod tests {
         all
     }
 
-    /// 손자 프로세스가 `started`를 만들고 5초 뒤 `done`을 만드는 명령.
+    /// 손자 프로세스가 `started`를 만들고 3초 뒤 `done`을 만드는 명령.
     fn slow_tree(dir: &Path) -> String {
         let dir = dir.display();
         if cfg!(windows) {
             format!(
-                "cmd /c \"echo x>{dir}\\started & ping -n 6 127.0.0.1 >nul & echo x>{dir}\\done\"; echo end"
+                "cmd /c \"echo x>{dir}\\started & ping -n 4 127.0.0.1 >nul & echo x>{dir}\\done\"; echo end"
             )
         } else {
-            format!("sh -c 'touch {dir}/started; sleep 5; touch {dir}/done'; echo end")
+            format!("sh -c 'touch {dir}/started; sleep 3; touch {dir}/done'; echo end")
         }
     }
 
-    async fn wait_for(path: &Path) {
-        let begin = Instant::now();
-        while !path.exists() {
-            assert!(begin.elapsed() < LONG, "{} never appeared", path.display());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    /// 테스트가 가상 시간을 쓰므로 실제 시간은 블로킹 스레드에서 기다린다.
+    async fn real_time(wait: impl FnOnce() + Send + 'static) {
+        tokio::task::spawn_blocking(wait).await.unwrap();
+    }
+
+    async fn wait_for(path: PathBuf) {
+        real_time(move || {
+            let begin = Instant::now();
+            while !path.exists() {
+                assert!(begin.elapsed() < LONG, "{} never appeared", path.display());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .await;
+    }
+
+    async fn assert_never_done(dir: &Path) {
+        real_time(|| std::thread::sleep(Duration::from_secs(4))).await;
+        assert!(!dir.join("done").exists());
     }
 
     #[tokio::test]
@@ -350,14 +339,17 @@ mod tests {
         assert_eq!(ShellKind::Pwsh.quote("it's ’;x"), "'it''s ’’;x'");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn timeout_kills_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let result = shell().run(&slow_tree(dir.path()), None, Duration::from_secs(3)).await;
+        let command = slow_tree(dir.path());
+        let task = tokio::spawn(async move { shell().run(&command, None, SHELL_TIMEOUT).await });
+        wait_for(dir.path().join("started")).await;
+        assert!(!task.is_finished());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let result = task.await.unwrap();
         assert!(matches!(result, Err(ShellError::TimedOut)), "{result:?}");
-        assert!(dir.path().join("started").exists());
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert!(!dir.path().join("done").exists());
+        assert_never_done(dir.path()).await;
     }
 
     #[tokio::test]
@@ -365,10 +357,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let command = slow_tree(dir.path());
         let task = tokio::spawn(async move { shell().run(&command, None, LONG).await });
-        wait_for(&dir.path().join("started")).await;
+        wait_for(dir.path().join("started")).await;
         task.abort();
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        assert!(!dir.path().join("done").exists());
+        assert_never_done(dir.path()).await;
     }
 
     #[tokio::test]
