@@ -262,6 +262,23 @@ fn does_not_follow_while_choosing_an_item() {
 }
 
 #[test]
+fn a_searched_item_stays_selected() {
+    let mut app = app();
+    keys(&mut app, "2");
+    log(&mut app, "a");
+    log(&mut app, "b");
+    keys(&mut app, "/b<CR>");
+    log(&mut app, "c");
+    assert_eq!(app.cursor(), 1);
+    keys(&mut app, "j");
+    log(&mut app, "d");
+    assert_eq!(app.cursor(), 3, "moving to the last row follows again");
+    keys(&mut app, "yy");
+    log(&mut app, "e");
+    assert_eq!(app.cursor(), 4);
+}
+
+#[test]
 fn opens_console_entries() {
     let mut app = app();
     keys(&mut app, "2");

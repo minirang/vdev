@@ -158,6 +158,8 @@ pub struct App {
     /// Elements는 `dom.selected`를 쓴다.
     cursors: [usize; 3],
     offsets: [usize; 3],
+    /// 맨 아래로 내려가면 새 항목을 따라가고, 위로 가거나 검색하면 멈춘다.
+    following: [bool; 3],
     searches: [Option<SearchState>; 3],
     hits: Vec<NodeId>,
     highlighted: Option<NodeId>,
@@ -191,6 +193,7 @@ impl App {
             running: false,
             cursors: [0; 3],
             offsets: [0; 3],
+            following: [true; 3],
             searches: [None, None, None],
             hits: Vec::new(),
             highlighted: None,
@@ -239,6 +242,7 @@ impl App {
         self.network.clear();
         self.cursors = [0; 3];
         self.offsets = [0; 3];
+        self.following = [true; 3];
         self.searches = [None, None, None];
         self.popup = None;
         self.target = None;
@@ -423,6 +427,7 @@ impl App {
         self.draft.clear();
         self.push_console(ConsoleEntry::new(Level::Input, source.trim_end()));
         self.cursors[View::Console as usize] = self.console.len() - 1;
+        self.following[View::Console as usize] = true;
         self.running = true;
         vec![Effect::Eval(source)]
     }
@@ -459,6 +464,7 @@ impl App {
                     View::Network => self.network.clear(),
                 }
                 self.cursors[self.view as usize] = 0;
+                self.following[self.view as usize] = true;
                 self.searches[self.view as usize] = None;
                 self.popup = None;
             }
@@ -576,7 +582,10 @@ impl App {
         let row = self.cursor().saturating_add_signed(delta).min(last);
         match self.view {
             View::Elements => self.dom.selected = self.dom.rows()[row].node,
-            view => self.cursors[view as usize] = row,
+            view => {
+                self.cursors[view as usize] = row;
+                self.following[view as usize] = delta > 0 && row == last;
+            }
         }
     }
 
@@ -697,6 +706,7 @@ impl App {
             if let Some(next) = next {
                 state.current = next + 1;
                 self.cursors[self.view as usize] = hits[next];
+                self.following[self.view as usize] = false;
             }
         }
         if state.total == 0 {
@@ -785,12 +795,12 @@ impl App {
 
     // --- 브라우저에서 온 메시지 ---
 
-    /// 커서가 끝에 있으면 새 항목을 따라간다. 항목을 고르는 중에는 대상이 바뀌지 않게 멈춘다.
+    /// 새 항목을 따라갈지. 항목을 고르는 중에는 대상이 바뀌지 않게 멈춘다.
     fn follows(&self, view: View) -> bool {
         let choosing = self.popup.is_some()
             || self.keys.pending().is_some()
             || matches!(self.mode, Mode::Command | Mode::Search);
-        self.cursors[view as usize] + 1 >= self.len_of(view) && !choosing
+        self.following[view as usize] && !choosing
     }
 
     fn after_push(&mut self, view: View, follow: bool, dropped: bool) {
