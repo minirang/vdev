@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use common::{TestChrome, serve};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 use vdev::cdp::browser::list_targets;
+use vdev::cdp::client::Client;
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -23,10 +24,17 @@ struct Tui {
 
 impl Tui {
     fn start(args: &[&str]) -> Tui {
+        Tui::start_in(None, args)
+    }
+
+    fn start_in(profile: Option<&Path>, args: &[&str]) -> Tui {
         let size = PtySize { rows: 24, cols: 100, pixel_width: 0, pixel_height: 0 };
         let pty = native_pty_system().openpty(size).unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_vdev"));
         command.args(args);
+        if let Some(profile) = profile {
+            command.env("VDEV_PROFILE", profile);
+        }
         let child = pty.slave.spawn_command(command).unwrap();
         let mut reader = pty.master.try_clone_reader().unwrap();
         let writer = Arc::new(Mutex::new(pty.master.take_writer().unwrap()));
@@ -205,4 +213,35 @@ fn explains_a_missing_browser() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("vdev --launch"), "{error}");
     assert!(output.stdout.is_empty());
+}
+
+/// 창이 뜨는 브라우저를 임시 프로필로 실행한다. `cargo test -- --ignored`로 돌린다.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "opens a browser window"]
+async fn launches_a_browser_that_outlives_vdev() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let page = serve(vec![("/", "text/html; charset=utf-8", "<h1>안녕</h1>".into())]).await;
+    let (port_text, url) = (port.to_string(), format!("localhost:{page}"));
+    let args = ["--port", &port_text, "--launch", &url];
+
+    let mut tui = Tui::start_in(Some(&profile), &args);
+    tui.until("first page", |s| s.contains("<h1>안녕</h1>"));
+    assert!(profile.is_dir());
+    tui.submit(":q");
+    assert!(tui.exit().success());
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = list_targets(port).await.expect("the browser must stay open").len();
+    let mut tui = Tui::start_in(Some(&profile), &args);
+    tui.until("second tab", |s| s.contains("<h1>안녕</h1>"));
+    assert_eq!(list_targets(port).await.unwrap().len(), before + 1);
+    tui.submit(":q");
+    assert!(tui.exit().success());
+
+    let target = list_targets(port).await.unwrap().remove(0);
+    let client = Client::connect(&target.ws_url, |_| {}, |_| {}).await.unwrap();
+    let _ = client.send("Browser.close", serde_json::json!({})).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
 }

@@ -64,7 +64,12 @@ pub async fn launch(port: u16, url: Option<&str>) -> anyhow::Result<Option<Targe
     }
 
     let program = find_browser().context("Chrome, Edge, Chromium을 찾을 수 없습니다")?;
-    let profile = std::env::home_dir().context("홈 폴더를 찾을 수 없습니다")?.join(".vdev/chrome-profile");
+    let profile = match std::env::var_os("VDEV_PROFILE") {
+        Some(path) => std::path::absolute(path)?,
+        None => {
+            std::env::home_dir().context("홈 폴더를 찾을 수 없습니다")?.join(".vdev").join("chrome-profile")
+        }
+    };
     let mut cmd = Command::new(program);
     cmd.arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile.display()))

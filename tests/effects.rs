@@ -12,7 +12,8 @@ use vdev::app::network::to_curl;
 use vdev::app::popup::Popup;
 use vdev::app::{App, Destination, Effect, ExportItem, Msg};
 use vdev::cdp::browser::Target;
-use vdev::effects::Runner;
+use vdev::cdp::client::Client;
+use vdev::effects::{Runner, system_clipboard};
 use vdev::shell::run::Shell;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -208,6 +209,31 @@ async fn search_reveals_deep_nodes() {
 }
 
 #[tokio::test]
+async fn highlights_the_selected_element_in_the_browser() {
+    let mut s =
+        Session::open("<style>div{margin:40px;padding:20px;border:5px solid}</style><div id=box>x</div>")
+            .await;
+    let ws_url = s.app.target.as_ref().unwrap().ws_url.clone();
+    let camera = Client::connect(&ws_url, |_| {}, |_| {}).await.unwrap();
+    let shoot = async || {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let png = camera.send("Page.captureScreenshot", serde_json::json!({})).await.unwrap();
+        png["data"].as_str().unwrap().to_string()
+    };
+    s.keys("2");
+    let plain = shoot().await;
+    s.keys("1/#box<CR>");
+    s.until("hit", |app| app.search().is_some()).await;
+    let highlighted = shoot().await;
+    if let Ok(dir) = std::env::var("VDEV_SHOTS") {
+        std::fs::write(format!("{dir}/highlight.b64"), &highlighted).unwrap();
+    }
+    assert_ne!(plain, highlighted);
+    s.keys("2");
+    assert_eq!(shoot().await, plain, "leaving Elements removes the highlight");
+}
+
+#[tokio::test]
 async fn expands_and_follows_mutations() {
     let mut s = Session::open("<ul><li>a<li>b</ul>").await;
     s.keys("/ul<CR>");
@@ -354,4 +380,17 @@ async fn recovers_from_a_closed_tab() {
     s.until("tabs", |app| matches!(app.popup, Some(Popup::Tabs { .. }))).await;
     s.attach(other).await;
     assert_eq!(s.js("1+1").await.unwrap(), "2");
+}
+
+/// 사용자의 클립보드를 쓰므로 `--ignored`로만 돌린다. 텍스트가 들어 있을 때만 바꾸고 되돌린다.
+#[test]
+#[ignore = "uses the real clipboard"]
+fn system_clipboard_keeps_text() {
+    let mut clipboard = arboard::Clipboard::new().unwrap();
+    let Ok(before) = clipboard.get_text() else { return eprintln!("skipped: the clipboard holds no text") };
+    let mut copy = system_clipboard();
+    copy("한글 \"q\"\n둘째 줄".into()).unwrap();
+    let copied = clipboard.get_text();
+    copy(before).unwrap();
+    assert_eq!(copied.unwrap().replace("\r\n", "\n"), "한글 \"q\"\n둘째 줄");
 }

@@ -17,7 +17,7 @@ cargo install --path .
 vdev --launch localhost:3000
 ```
 
-`--launch`는 vdev 전용 프로필(`~/.vdev/chrome-profile`)로 Chrome을 띄웁니다. Chrome 136부터는 평소 쓰는 프로필에서 원격 디버깅을 켤 수 없기 때문입니다. 필요한 로그인은 이 프로필에서 한 번만 하면 유지됩니다.
+`--launch`는 vdev 전용 프로필(`~/.vdev/chrome-profile`)로 Chrome을 띄웁니다. Chrome 136부터는 평소 쓰는 프로필에서 원격 디버깅을 켤 수 없기 때문입니다. 필요한 로그인은 이 프로필에서 한 번만 하면 유지됩니다. 위치를 바꾸려면 환경 변수 `VDEV_PROFILE`에 경로를 지정하세요.
 
 직접 띄운 브라우저에 붙을 수도 있습니다.
 
@@ -89,4 +89,4 @@ DOM과 CSS 편집, JS 중단점, 요청 가로채기, iframe 내부 탐색, WebS
 cargo test
 ```
 
-통합 테스트는 설치된 Chrome을 headless로 띄웁니다. 구조는 단순합니다. `app`은 I/O가 없는 상태 머신이라 `Msg`를 받아 `Effect`를 돌려주고, `effects`가 그것을 브라우저와 셸에서 실행합니다. `ui`는 상태를 그리기만 합니다.
+통합 테스트는 설치된 Chrome을 headless로 띄웁니다. 창이 뜨는 `--launch` 테스트는 `cargo test -- --ignored`로 따로 돌립니다. 구조는 단순합니다. `app`은 I/O가 없는 상태 머신이라 `Msg`를 받아 `Effect`를 돌려주고, `effects`가 그것을 브라우저와 셸에서 실행합니다. `ui`는 상태를 그리기만 합니다.
