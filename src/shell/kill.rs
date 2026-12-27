@@ -75,16 +75,34 @@ mod os {
     }
 
     pub fn kill(root: Root) {
-        unsafe { TerminateProcess(root.handle.as_raw_handle(), 1) };
-        for pid in children(root.pid) {
-            // 부모보다 먼저 생긴 프로세스는 예전에 같은 PID를 쓰던 다른 프로세스의 자식이다.
-            if let Some(child) = open(pid).filter(|c| c.created >= root.created) {
-                kill(child);
+        let mut tree = vec![root];
+        let mut killed = 0;
+        // 목록을 만드는 사이에 새로 생긴 후손이 없을 때까지 되풀이한다.
+        while killed < tree.len() {
+            let processes = snapshot();
+            let mut i = 0;
+            while i < tree.len() {
+                let Root { pid: parent, created, .. } = tree[i];
+                for (pid, _) in processes.iter().filter(|p| p.1 == parent) {
+                    // 부모보다 먼저 생긴 프로세스는 예전에 같은 PID를 쓰던 다른 프로세스의 자식이다.
+                    if tree.iter().all(|p| p.pid != *pid)
+                        && let Some(child) = open(*pid).filter(|c| c.created >= created)
+                    {
+                        tree.push(child);
+                    }
+                }
+                i += 1;
             }
+            for process in &tree[killed..] {
+                unsafe { TerminateProcess(process.handle.as_raw_handle(), 1) };
+            }
+            killed = tree.len();
         }
     }
 
-    fn children(parent: u32) -> Vec<u32> {
+    /// 실행 중인 모든 프로세스의 `(PID, 부모 PID)`.
+    fn snapshot() -> Vec<(u32, u32)> {
+        let conhost: Vec<u16> = "conhost.exe".encode_utf16().chain([0]).collect();
         let mut found = Vec::new();
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -96,8 +114,10 @@ mod os {
             entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
             let mut more = Process32FirstW(snapshot.as_raw_handle(), &mut entry);
             while more != 0 {
-                if entry.th32ParentProcessID == parent && entry.th32ProcessID != parent {
-                    found.push(entry.th32ProcessID);
+                // 콘솔이 먼저 죽으면 실행 중이던 명령만 끝나고 셸이 다음 명령으로 넘어간다.
+                // 쓰는 프로세스가 모두 없어지면 스스로 끝난다.
+                if !entry.szExeFile.starts_with(&conhost) {
+                    found.push((entry.th32ProcessID, entry.th32ParentProcessID));
                 }
                 more = Process32NextW(snapshot.as_raw_handle(), &mut entry);
             }

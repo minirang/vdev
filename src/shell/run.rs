@@ -346,7 +346,7 @@ mod tests {
         let task = tokio::spawn(async move { shell().run(&command, None, SHELL_TIMEOUT).await });
         wait_for(dir.path().join("started")).await;
         assert!(!task.is_finished());
-        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::advance(SHELL_TIMEOUT + Duration::from_secs(1)).await;
         let result = task.await.unwrap();
         assert!(matches!(result, Err(ShellError::TimedOut)), "{result:?}");
         assert_never_done(dir.path()).await;
