@@ -300,6 +300,14 @@ mod tests {
     }
 
     #[test]
+    fn curl_quotes_hostile_methods() {
+        let mut request = post("");
+        request.method = "`id`|x'".into();
+        let command = to_curl(&request, ShellKind::Posix);
+        assert!(command.contains(r" -X '`id`|x'\''' "), "{command}");
+    }
+
+    #[test]
     fn curl_powershell() {
         let program = if cfg!(windows) { "curl.exe" } else { "curl" };
         let command = to_curl(&post("it's ’;calc \\\"q\""), ShellKind::Pwsh);
