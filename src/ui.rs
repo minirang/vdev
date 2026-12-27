@@ -110,7 +110,8 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         Some(Popup::Tabs { targets, cursor }) => {
             let top = (cursor + 1).saturating_sub(height);
             let row = |(n, target): (usize, &crate::cdp::browser::Target)| {
-                let text = fit(&format!("{}  {}", target.title, target.url), width.saturating_sub(2));
+                let text = format!("{}  {}", target.title, target.url);
+                let text = fit(text.trim_start(), width.saturating_sub(2));
                 selectable(vec![Span::raw(text)], n == *cursor)
             };
             return targets.iter().enumerate().skip(top).take(height).map(row).collect();

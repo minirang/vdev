@@ -1,0 +1,92 @@
+# vdev
+
+터미널에서 Vim 키로 쓰는 Chromium DevTools입니다. DOM, 콘솔, 네트워크를 마우스 없이 다루고, 로컬 셸의 출력을 페이지의 JS에 바로 넣을 수 있습니다.
+
+```
+ 1 Elements  2 Console  3 Network                       http://localhost:3000/
+  ▾ <body>
+    ▾ <main id="app">
+>       <button class="buy">사기</button>
+ NORMAL                                                              /buy  2/5
+```
+
+## 설치와 실행
+
+```powershell
+cargo install --path .
+vdev --launch localhost:3000
+```
+
+`--launch`는 vdev 전용 프로필(`~/.vdev/chrome-profile`)로 Chrome을 띄웁니다. Chrome 136부터는 평소 쓰는 프로필에서 원격 디버깅을 켤 수 없기 때문입니다. 필요한 로그인은 이 프로필에서 한 번만 하면 유지됩니다.
+
+직접 띄운 브라우저에 붙을 수도 있습니다.
+
+```powershell
+chrome --remote-debugging-port=9222 --user-data-dir=C:\chrome-dev
+vdev
+```
+
+| 옵션 | 설명 |
+|---|---|
+| `--port 9222` | 원격 디버깅 포트 |
+| `--launch [URL]` | 브라우저를 함께 실행. 이미 떠 있으면 URL만 새 탭으로 엶 |
+| `--shell NAME` | 로컬 명령에 쓸 셸. 기본값은 Windows에서 `pwsh`(없으면 `powershell`), Unix에서 `$SHELL` |
+
+> 원격 디버깅 포트가 열려 있는 동안에는 이 PC의 다른 프로그램도 그 브라우저를 조종할 수 있습니다. 전용 프로필에는 개발에 필요한 계정만 로그인하세요.
+
+## 키
+
+| 어디서나 | |
+|---|---|
+| `1` `2` `3`, `Tab` | 뷰 전환 |
+| `j` `k`, `gg` `G`, `Ctrl-d` `Ctrl-u` | 이동 |
+| `/`, `n` `N` | 검색. Elements에서는 텍스트, CSS 선택자, XPath를 모두 받음 |
+| `yy` | 복사 (HTML, 로그나 객체의 JSON, 응답 본문) |
+| `Enter` | 펼치기, 로그 전체 보기, 요청 상세 |
+| `Esc`, `q` | 닫기, 종료 |
+
+| 뷰별 | |
+|---|---|
+| Elements | `h` `l` 접기와 펼치기, `ys` CSS 선택자 복사 |
+| Console | `i` JS 입력, 입력 중 `↑` `↓` 이전 입력, `Ctrl-c` 실행 취소 |
+| Network | `yc` curl 명령으로 복사 |
+
+| 명령 | |
+|---|---|
+| `:w 파일`, `:w! 파일` | 선택한 항목을 저장. `!`를 붙이면 덮어씀 |
+| `:!명령` | 선택한 항목을 로컬 명령의 표준 입력으로 넘김. 예: `:!jq .items` |
+| `:tabs` | 다른 탭에 연결 |
+| `:clear` | 현재 로그 지우기 |
+| `:q` | 종료 |
+
+한글 입력 상태에서도 Normal 모드의 키가 동작합니다(`ㅓ` = `j`).
+
+## 셸 브릿지
+
+콘솔 입력에 `` sh`...` ``를 쓰면 로컬 셸에서 먼저 실행하고, 그 출력을 JS 문자열로 바꿔 넣습니다.
+
+```js
+JSON.parse(sh`cat fixtures/user.json`).name
+localStorage.setItem('token', sh`gh auth token`)
+document.title = sh`git branch --show-current`
+```
+
+- 프롬프트에서 직접 Enter를 눌렀을 때만 실행합니다. 페이지가 보낸 텍스트나 셸 출력에 들어 있는 `` sh`...` ``는 실행하지 않고, 붙여넣은 줄바꿈도 실행으로 치지 않습니다.
+- 명령이 실패하거나 30초를 넘기면 오류를 보여 주고 JS는 실행하지 않습니다.
+- `${...}`는 JS 보간이 아니라 셸 변수로 넘어갑니다. 백틱은 `` \` ``로 씁니다.
+- 명령이 백슬래시로 끝나면 닫는 백틱과 붙지 않게 공백을 하나 두세요. 예: `` sh`dir C:\ ` ``
+- 조건문 안에 있어도 항상 실행됩니다. JS보다 먼저 치환하기 때문입니다.
+
+셸 출력은 페이지의 JS가 읽을 수 있습니다. 믿을 수 없는 페이지에서 비밀 값을 넣지 마세요.
+
+## 아직 없는 것
+
+DOM과 CSS 편집, JS 중단점, 요청 가로채기, iframe 내부 탐색, WebSocket 메시지, 설정 파일.
+
+## 개발
+
+```powershell
+cargo test
+```
+
+통합 테스트는 설치된 Chrome을 headless로 띄웁니다. 구조는 단순합니다. `app`은 I/O가 없는 상태 머신이라 `Msg`를 받아 `Effect`를 돌려주고, `effects`가 그것을 브라우저와 셸에서 실행합니다. `ui`는 상태를 그리기만 합니다.

@@ -1,0 +1,208 @@
+//! 실제 바이너리를 가상 터미널에서 실행한다. Windows에서는 ConPTY를 거친다.
+
+mod common;
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::{TestChrome, serve};
+use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
+use vdev::cdp::browser::list_targets;
+
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Tui {
+    child: Box<dyn Child + Send + Sync>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    parser: Arc<Mutex<vt100::Parser>>,
+    _master: Box<dyn MasterPty + Send>,
+}
+
+impl Tui {
+    fn start(args: &[&str]) -> Tui {
+        let size = PtySize { rows: 24, cols: 100, pixel_width: 0, pixel_height: 0 };
+        let pty = native_pty_system().openpty(size).unwrap();
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_vdev"));
+        command.args(args);
+        let child = pty.slave.spawn_command(command).unwrap();
+        let mut reader = pty.master.try_clone_reader().unwrap();
+        let writer = Arc::new(Mutex::new(pty.master.take_writer().unwrap()));
+        let parser =
+            Arc::new(Mutex::new(vt100::Parser::new(24.try_into().unwrap(), 100.try_into().unwrap(), 0)));
+        let (screen, reply) = (parser.clone(), writer.clone());
+        std::thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut chunk) {
+                // ConPTY는 커서 위치를 물어보고 답을 받아야 시작한다.
+                if chunk[..n].windows(4).any(|w| w == b"\x1b[6n") {
+                    reply.lock().unwrap().write_all(b"\x1b[1;1R").unwrap();
+                }
+                screen.lock().unwrap().process(&chunk[..n]);
+            }
+        });
+        Tui { child, writer, parser, _master: pty.master }
+    }
+
+    /// 한 번에 써 넣는다. 붙여넣기와 같다.
+    fn paste(&self, text: &str) {
+        let mut writer = self.writer.lock().unwrap();
+        writer.write_all(text.as_bytes()).unwrap();
+        writer.flush().unwrap();
+    }
+
+    /// 사람처럼 한 글자씩 친다.
+    fn keys(&self, text: &str) {
+        for c in text.chars() {
+            self.paste(&c.to_string());
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// `text`가 화면에 나타나고 잠시 뒤에 Enter를 친다. 부하가 크면 이어 친 키도 몰려 들어가서,
+    /// 곧바로 친 Enter는 붙여넣기의 일부로 보고 실행하지 않는다.
+    fn submit(&self, text: &str) {
+        self.keys(text);
+        let tail: String = text.chars().skip(text.chars().count().saturating_sub(6)).collect();
+        self.until(text, |s| s.trim_end().ends_with(tail.trim_end()));
+        std::thread::sleep(Duration::from_millis(700));
+        self.paste("\r");
+    }
+
+    fn screen(&self) -> String {
+        self.parser.lock().unwrap().screen().rows(0, 100).collect::<Vec<_>>().join("\n")
+    }
+
+    fn until(&self, what: &str, done: impl Fn(&str) -> bool) -> String {
+        let begin = Instant::now();
+        loop {
+            let screen = self.screen();
+            if done(&screen) {
+                return screen;
+            }
+            assert!(begin.elapsed() < WAIT, "timed out: {what}\n{screen}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn exit(&mut self) -> ExitStatus {
+        let begin = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                std::thread::sleep(Duration::from_millis(200));
+                return status;
+            }
+            assert!(begin.elapsed() < WAIT, "did not exit\n{}", self.screen());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+impl Drop for Tui {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+async fn open(html: &str) -> (Arc<TestChrome>, Tui) {
+    let chrome = TestChrome::shared();
+    let page = serve(vec![("/", "text/html; charset=utf-8", html.into())]).await;
+    let port = chrome.port.to_string();
+    let tui = Tui::start(&["--port", &port, "--launch", &format!("localhost:{page}/")]);
+    tui.until("page", |s| s.contains("<body") && s.contains(&format!("localhost:{page}")));
+    (chrome, tui)
+}
+
+fn creates(file: &Path) -> String {
+    format!("echo x > '{}'", file.display())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drives_a_page_from_the_keyboard() {
+    let (_chrome, mut tui) = open("<main><button id=buy>사기</button></main>").await;
+    tui.submit("/#buy");
+    let screen = tui.until("hit", |s| s.contains("/#buy  1/1"));
+    assert!(
+        screen.lines().any(|l| l.starts_with('>') && l.contains("<button id=\"buy\">사기</button>")),
+        "{screen}"
+    );
+
+    tui.keys("2i");
+    tui.until("insert", |s| s.contains("INSERT"));
+    tui.submit("sh`echo '한글 출력'`.length");
+    tui.until("result", |s| s.lines().any(|l| l.contains("‹ 5")));
+    tui.keys("\x1b");
+    tui.until("normal", |s| s.contains("NORMAL"));
+    tui.keys("3");
+    tui.until("network", |s| s.contains("localhost") && !s.contains("‹ 5"));
+
+    tui.submit(":q");
+    assert!(tui.exit().success());
+    let parser = tui.parser.lock().unwrap();
+    assert!(!parser.screen().alternate_screen() && !parser.screen().hide_cursor());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pasted_newline_does_not_run_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+    let (_chrome, tui) = open("").await;
+    tui.keys("2i");
+    tui.until("insert", |s| s.contains("INSERT"));
+    tui.paste(&format!("sh`{}`\r", creates(&first)));
+    tui.until("hint", |s| s.contains("붙여넣은 줄바꿈"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!first.exists());
+    tui.keys("\r");
+    tui.until("run", |_| first.exists());
+
+    tui.keys("\x1b");
+    tui.until("normal", |s| s.contains("NORMAL"));
+    tui.paste(&format!(":!{}\r", creates(&second)));
+    tui.until("command prompt", |s| s.contains("COMMAND"));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!second.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_stops_running_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (started, finished) = (dir.path().join("started"), dir.path().join("finished"));
+    let sleep = if cfg!(windows) { "ping -n 4 127.0.0.1 > $null" } else { "sleep 3" };
+    let (_chrome, mut tui) = open("").await;
+    tui.submit(&format!(":!{}; {sleep}; {}", creates(&started), creates(&finished)));
+    tui.until("start", |_| started.exists());
+    tui.keys("q");
+    assert!(tui.exit().success());
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!finished.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn asks_which_tab_to_use() {
+    let chrome = TestChrome::shared();
+    let page = serve(vec![("/", "text/html", b"<title>second</title>".into())]).await;
+    let target = chrome.tab(&format!("localhost:{page}")).await;
+    while !list_targets(chrome.port).await.unwrap().iter().any(|t| t.id == target.id && t.title == "second") {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let tui = Tui::start(&["--port", &chrome.port.to_string()]);
+    let screen = tui.until("tabs", |s| s.contains("second") && s.contains("Enter"));
+    let row = screen.lines().position(|l| l.contains("second")).unwrap();
+    tui.keys(&"j".repeat(row - 1));
+    tui.keys("\r");
+    tui.until("attached", |s| s.contains("<title>second</title>") || s.contains("<head>"));
+}
+
+#[test]
+fn explains_a_missing_browser() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let output =
+        Command::new(env!("CARGO_BIN_EXE_vdev")).args(["--port", &port.to_string()]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("vdev --launch"), "{error}");
+    assert!(output.stdout.is_empty());
+}

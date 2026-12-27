@@ -162,6 +162,8 @@ pub struct App {
     following: [bool; 3],
     searches: [Option<SearchState>; 3],
     hits: Vec<NodeId>,
+    /// DOM 검색을 기다리는 동안 문서가 바뀌었는지.
+    search_is_stale: bool,
     highlighted: Option<NodeId>,
     size: (u16, u16),
     keys: Keys,
@@ -196,6 +198,7 @@ impl App {
             following: [true; 3],
             searches: [None, None, None],
             hits: Vec::new(),
+            search_is_stale: false,
             highlighted: None,
             size: (80, 24),
             keys: Keys::default(),
@@ -675,6 +678,7 @@ impl App {
         }
         if self.view == View::Elements {
             self.notice(format!("찾는 중: {query}"));
+            self.search_is_stale = false;
             return vec![Effect::SearchDom(query.into())];
         }
         self.searches[self.view as usize] = Some(SearchState { query: query.into(), total: 0, current: 0 });
@@ -828,6 +832,7 @@ impl App {
                 DomChange::Reload => {
                     self.dom = DomTree::default();
                     self.searches[View::Elements as usize] = None;
+                    self.search_is_stale = true;
                     self.highlighted = None;
                     return vec![Effect::LoadDocument];
                 }
@@ -882,6 +887,9 @@ impl App {
                 for (id, attributes) in list {
                     self.dom.set_attributes(id, &attributes);
                 }
+            }
+            Outcome::Hits { query, .. } if std::mem::take(&mut self.search_is_stale) => {
+                return vec![Effect::SearchDom(query)];
             }
             Outcome::Hits { query, result: Ok(ids) } => {
                 self.hits = ids.into_iter().filter(|id| self.dom.contains(*id)).collect();

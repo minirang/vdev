@@ -182,6 +182,18 @@ fn searches_dom() {
 }
 
 #[test]
+fn search_restarts_when_the_document_changes() {
+    let mut app = app();
+    keys(&mut app, "/buy<CR>");
+    event(&mut app, "DOM.documentUpdated", json!({}));
+    let stale = || Outcome::Hits { query: "buy".into(), result: Ok(vec![77]) };
+    assert_eq!(done(&mut app, stale()), [Effect::SearchDom("buy".into())]);
+    done(&mut app, Outcome::Document(Ok(document())));
+    assert_eq!(done(&mut app, stale()), [], "nodes outside the tree (iframes) must not loop");
+    assert!(app.status_is_error);
+}
+
+#[test]
 fn document_updated_reloads() {
     let mut app = app();
     keys(&mut app, "jjj");
