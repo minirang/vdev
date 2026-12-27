@@ -1,0 +1,13 @@
+[package]
+name = "vdev"
+version = "0.1.0"
+edition = "2024"
+description = "Vim-driven terminal DevTools for Chromium"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
