@@ -430,9 +430,10 @@ fn request(r: &RequestEntry, page: &str, width: usize) -> Vec<Span<'static>> {
             },
         ),
     };
-    let size = r.size.map_or("-".into(), human_size);
+    let size = if r.cached { "캐시".into() } else { r.size.map_or("-".into(), human_size) };
+    let size = format!("{}{size}", " ".repeat(9usize.saturating_sub(size.width())));
     let time = r.millis().map_or("-".into(), |ms| format!("{ms} ms"));
-    let facts = format!(" {:<7} {:<10} {size:>9} {time:>9}  ", fit(&r.method, 7), fit(&r.kind, 10));
+    let facts = format!(" {:<7} {:<10} {size} {time:>9}  ", fit(&r.method, 7), fit(&r.kind, 10));
     let url = short_url(&r.url, page, width.saturating_sub(facts.width() + 4));
     vec![Span::styled(format!("{status:<4}"), color), Span::raw(facts).dim(), Span::raw(url)]
 }

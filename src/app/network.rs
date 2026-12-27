@@ -34,6 +34,8 @@ pub struct RequestEntry {
     pub finished: Option<f64>,
     pub state: Status,
     pub redirected: bool,
+    /// 네트워크를 거치지 않고 캐시에서 왔다.
+    pub cached: bool,
     has_extra_request: bool,
     has_extra_response: bool,
 }
@@ -60,6 +62,7 @@ impl RequestEntry {
 
     fn set_response(&mut self, response: &Value) {
         self.http_status = response["status"].as_u64().map(|s| s as u16);
+        self.cached |= response["fromDiskCache"] == true || response["fromPrefetchCache"] == true;
         self.mime = response["mimeType"].as_str().unwrap_or_default().into();
         if !self.has_extra_response {
             self.response_headers = headers(&response["headers"]);
@@ -125,6 +128,7 @@ impl NetworkLog {
                 entry.response_headers = headers(&params["headers"]);
                 entry.has_extra_response = true;
             }
+            ("Network.requestServedFromCache", Some(entry)) => entry.cached = true,
             ("Network.responseReceived", Some(entry)) => {
                 entry.set_response(&params["response"]);
                 if let Some(kind) = params["type"].as_str() {
@@ -296,6 +300,22 @@ mod tests {
         assert_eq!(entry(0).millis(), Some(250));
         assert_eq!(entry(1).state, Status::Failed("net::ERR_FAILED".into()));
         assert_eq!((entry(2).state.clone(), entry(2).millis()), (Status::Pending, None));
+    }
+
+    #[test]
+    fn knows_cached_responses() {
+        let mut from_disk = response(200);
+        from_disk["fromDiskCache"] = true.into();
+        let log = log(&[
+            ("requestWillBeSent", sent("1", "http://a/1")),
+            ("requestWillBeSent", sent("2", "http://a/2")),
+            ("requestWillBeSent", sent("3", "http://a/3")),
+            ("requestServedFromCache", json!({ "requestId": "1" })),
+            ("responseReceived", json!({ "requestId": "1", "response": response(200) })),
+            ("responseReceived", json!({ "requestId": "2", "response": from_disk })),
+            ("responseReceived", json!({ "requestId": "3", "response": response(200) })),
+        ]);
+        assert_eq!(log.entries().iter().map(|e| e.cached).collect::<Vec<_>>(), [true, true, false]);
     }
 
     #[test]
