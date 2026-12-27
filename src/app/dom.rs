@@ -191,6 +191,10 @@ impl DomTree {
         }
     }
 
+    pub fn contains(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
     pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         self.nodes.get(&id)?.parent.filter(|p| *p != self.root)
     }

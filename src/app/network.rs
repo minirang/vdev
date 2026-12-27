@@ -15,8 +15,10 @@ pub enum Status {
     Failed(String),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RequestEntry {
+    /// 리다이렉트된 요청은 CDP id가 같으므로 따로 붙인 번호.
+    pub serial: u64,
     pub id: String,
     pub method: String,
     pub url: String,
@@ -31,6 +33,7 @@ pub struct RequestEntry {
     pub started: f64,
     pub finished: Option<f64>,
     pub state: Status,
+    pub redirected: bool,
     has_extra_request: bool,
     has_extra_response: bool,
 }
@@ -52,6 +55,7 @@ impl RequestEntry {
 #[derive(Default)]
 pub struct NetworkLog {
     entries: Ring<RequestEntry>,
+    next_serial: u64,
     /// 쿠키까지 든 실제 요청 헤더. 요청 이벤트보다 먼저 올 수 있어서 따로 보관한다.
     early_headers: HashMap<String, Headers>,
 }
@@ -61,8 +65,13 @@ impl NetworkLog {
         &self.entries
     }
 
+    pub fn find(&self, serial: u64) -> Option<&RequestEntry> {
+        self.entries.iter().rev().find(|e| e.serial == serial)
+    }
+
     pub fn clear(&mut self) {
-        *self = NetworkLog::default();
+        self.entries.clear();
+        self.early_headers.clear();
     }
 
     /// 가장 오래된 요청을 버렸으면 `true`.
@@ -78,6 +87,7 @@ impl NetworkLog {
                     previous.set_response(&params["redirectResponse"]);
                     previous.finished = time;
                     previous.state = Status::Done;
+                    previous.redirected = true;
                 }
                 return self.push(id, params);
             }
@@ -124,7 +134,9 @@ impl NetworkLog {
         let request = &params["request"];
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let early = self.early_headers.remove(id);
+        self.next_serial += 1;
         self.entries.push(RequestEntry {
+            serial: self.next_serial,
             id: id.into(),
             method: text(&request["method"]),
             url: text(&request["url"]) + request["urlFragment"].as_str().unwrap_or_default(),
