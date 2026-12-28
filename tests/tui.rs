@@ -10,8 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::{TestChrome, serve};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
-use vdev::cdp::browser::list_targets;
-use vdev::cdp::client::Client;
+use vdev::cdp::browser::{Browser, Endpoint};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -116,9 +115,11 @@ impl Drop for Tui {
 
 async fn open(html: &str) -> (Arc<TestChrome>, Tui) {
     let chrome = TestChrome::shared();
+    // 빈 탭 하나만 있으면 vdev가 그것을 쓰므로, 함께 도는 테스트끼리 겹친다.
+    chrome.tab("about:blank").await;
     let page = serve(vec![("/", "text/html; charset=utf-8", html.into())]).await;
     let port = chrome.port.to_string();
-    let tui = Tui::start(&["--port", &port, "--launch", &format!("localhost:{page}/")]);
+    let tui = Tui::start(&["--port", &port, &format!("localhost:{page}/")]);
     tui.until("page", |s| s.contains("<body") && s.contains(&format!("localhost:{page}")));
     (chrome, tui)
 }
@@ -209,7 +210,8 @@ async fn asks_which_tab_to_use() {
     let chrome = TestChrome::shared();
     let page = serve(vec![("/", "text/html", b"<title>second</title>".into())]).await;
     let target = chrome.tab(&format!("localhost:{page}")).await;
-    while !list_targets(chrome.port).await.unwrap().iter().any(|t| t.id == target.id && t.title == "second") {
+    let browser = chrome.browser().await;
+    while !browser.tabs().await.unwrap().iter().any(|t| t.id == target.id && t.title == "second") {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let tui = Tui::start(&["--port", &chrome.port.to_string()]);
@@ -227,7 +229,7 @@ fn explains_a_missing_browser() {
         Command::new(env!("CARGO_BIN_EXE_vdev")).args(["--port", &port.to_string()]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("vdev --launch"), "{error}");
+    assert!(error.contains(&port.to_string()), "{error}");
     assert!(output.stdout.is_empty());
 }
 
@@ -237,10 +239,13 @@ fn explains_a_missing_browser() {
 async fn launches_a_browser_that_outlives_vdev() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("profile");
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let page = serve(vec![("/", "text/html; charset=utf-8", "<h1>안녕</h1>".into())]).await;
-    let (port_text, url) = (port.to_string(), format!("localhost:{page}"));
-    let args = ["--port", &port_text, "--launch", &url];
+    let url = format!("localhost:{page}");
+    let args = ["--isolated", &url];
+    let tabs = async || {
+        let browser = Browser::connect(Endpoint::Profile(profile.clone())).await;
+        browser.expect("the browser must stay open").tabs().await.unwrap()
+    };
 
     let mut tui = Tui::start_in(Some(&profile), &args);
     tui.until("first page", |s| s.contains("<h1>안녕</h1>"));
@@ -249,15 +254,16 @@ async fn launches_a_browser_that_outlives_vdev() {
     assert!(tui.exit().success());
 
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let before = list_targets(port).await.expect("the browser must stay open").len();
+    assert_eq!(tabs().await.len(), 1, "the first page reuses the blank tab");
     let mut tui = Tui::start_in(Some(&profile), &args);
     tui.until("second tab", |s| s.contains("<h1>안녕</h1>"));
-    assert_eq!(list_targets(port).await.unwrap().len(), before + 1);
+    assert_eq!(tabs().await.len(), 2);
     tui.submit(":q");
     assert!(tui.exit().success());
 
-    let target = list_targets(port).await.unwrap().remove(0);
-    let client = Client::connect(&target.ws_url, |_| {}, |_| {}).await.unwrap();
+    let browser = Browser::connect(Endpoint::Profile(profile.clone())).await.unwrap();
+    let id = tabs().await.remove(0).id;
+    let client = browser.attach(&id, |_| {}, |_| {}).await.unwrap();
     let _ = client.send("Browser.close", serde_json::json!({})).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
 }

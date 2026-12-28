@@ -710,7 +710,12 @@ impl App {
         match name {
             "" => {}
             "q" | "q!" | "quit" => return vec![Effect::Quit],
-            "tabs" => return vec![Effect::ListTabs],
+            "tabs" => {
+                if self.target.is_none() {
+                    self.notice("탭을 찾는 중입니다. 브라우저가 물으면 허용을 누르세요");
+                }
+                return vec![Effect::ListTabs];
+            }
             "reload" => return self.reload(false),
             "goto" if argument.trim().is_empty() => self.error("주소를 입력하세요. 예: :goto localhost:3000"),
             "goto" => return vec![Effect::Navigate(normalize_url(argument.trim()))],
@@ -1427,6 +1432,7 @@ impl App {
                 let current = self.target.as_ref().map(|t| &t.id);
                 let cursor = targets.iter().position(|t| Some(&t.id) == current).unwrap_or(0);
                 self.popup = Some(Popup::Tabs { targets, cursor });
+                self.notice("");
             }
             Outcome::Document(Err(error))
             | Outcome::Hits { result: Err(error), .. }

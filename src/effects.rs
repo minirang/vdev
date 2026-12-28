@@ -18,7 +18,7 @@ use crate::app::network::to_curl;
 use crate::app::panels::{Area, resources, storage_rows};
 use crate::app::popup::Body;
 use crate::app::{Destination, Effect, ExportItem, Exported, Msg, Outcome};
-use crate::cdp::browser::{Target, list_targets};
+use crate::cdp::browser::{Browser, Target};
 use crate::cdp::client::{CdpError, Client};
 use crate::shell::run::{SHELL_TIMEOUT, Shell, expand};
 
@@ -85,7 +85,7 @@ struct Running {
 }
 
 pub struct Runner {
-    port: u16,
+    browser: Browser,
     shell: Shell,
     copy: Arc<Mutex<CopyFn>>,
     reporter: Reporter,
@@ -95,9 +95,9 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn new(port: u16, shell: Shell, copy: CopyFn, tx: UnboundedSender<Msg>) -> Runner {
+    pub fn new(browser: Browser, shell: Shell, copy: CopyFn, tx: UnboundedSender<Msg>) -> Runner {
         Runner {
-            port,
+            browser,
             shell,
             copy: Arc::new(Mutex::new(copy)),
             reporter: Reporter { conn: 0, tx },
@@ -264,9 +264,9 @@ impl Runner {
                 });
             }
             Effect::ListTabs => {
-                let port = self.port;
+                let browser = self.browser.clone();
                 tokio::spawn(async move {
-                    reporter.send(Outcome::Tabs(list_targets(port).await.map_err(|e| format!("{e:#}"))));
+                    reporter.send(Outcome::Tabs(browser.tabs().await.map_err(|e| format!("{e:#}"))));
                 });
             }
             Effect::Quit => {}
@@ -297,9 +297,9 @@ impl Runner {
             old.close();
         }
         self.reporter.conn = conn;
-        let (reporter, slot) = (self.reporter.clone(), self.client.clone());
+        let (browser, reporter, slot) = (self.browser.clone(), self.reporter.clone(), self.client.clone());
         self.attaching = Some(tokio::spawn(async move {
-            let result = connect(&target, &reporter).await;
+            let result = connect(&browser, &target, &reporter).await;
             reporter.send(match result {
                 Ok(client) => {
                     *lock(&slot) = Some(client);
@@ -331,7 +331,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-async fn connect(target: &Target, reporter: &Reporter) -> anyhow::Result<Client> {
+async fn connect(browser: &Browser, target: &Target, reporter: &Reporter) -> anyhow::Result<Client> {
     let Reporter { conn, tx } = reporter.clone();
     let closed = tx.clone();
     let on_event = move |event| {
@@ -340,7 +340,7 @@ async fn connect(target: &Target, reporter: &Reporter) -> anyhow::Result<Client>
     let on_close = move |reason| {
         let _ = closed.send(Msg::Closed { conn, reason });
     };
-    let client = Client::connect(&target.ws_url, on_event, on_close).await?;
+    let client = browser.attach(&target.id, on_event, on_close).await?;
     for domain in ["DOM", "Overlay", "Runtime", "Log", "Network", "Page", "CSS", "Performance"] {
         let method = format!("{domain}.enable");
         let result = timeout(Duration::from_secs(10), client.send(&method, json!({}))).await;

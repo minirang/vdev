@@ -4,7 +4,7 @@ use super::panels::Area;
 use super::*;
 
 fn target(id: &str) -> Target {
-    Target { id: id.into(), title: "제목".into(), url: "http://a/".into(), ws_url: format!("ws://{id}") }
+    Target { id: id.into(), title: "제목".into(), url: "http://a/".into() }
 }
 
 fn el(id: i64, name: &str, children: Vec<Value>) -> Value {
@@ -616,6 +616,9 @@ fn closed_tab_can_be_replaced() {
     assert!(app.status.contains("탭이 닫혔습니다") && app.status.contains(":tabs"));
     assert_eq!(keys(&mut app, "j"), []);
     assert_eq!(keys(&mut app, ":tabs<CR>"), [Effect::ListTabs]);
+    assert!(app.status.contains("허용"), "reconnecting may ask for permission");
+    done(&mut app, Outcome::Tabs(Ok(vec![target("a")])));
+    assert_eq!(app.status, "");
 }
 
 #[test]

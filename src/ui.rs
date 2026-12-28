@@ -483,12 +483,7 @@ mod tests {
     use crate::cdp::client::CdpEvent;
 
     fn target() -> Target {
-        Target {
-            id: "t".into(),
-            title: "제목".into(),
-            url: "http://localhost:3000/".into(),
-            ws_url: String::new(),
-        }
+        Target { id: "t".into(), title: "제목".into(), url: "http://localhost:3000/".into() }
     }
 
     fn el(id: i64, name: &str, children: Vec<Value>) -> Value {

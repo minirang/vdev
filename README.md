@@ -15,25 +15,26 @@
 
 ```powershell
 cargo install --path .
-vdev --launch localhost:3000
+vdev                   # 열려 있는 탭 중에서 고르기
+vdev localhost:3000    # 새 탭으로 열기
 ```
 
-`--launch`는 vdev 전용 프로필(`~/.vdev/chrome-profile`)로 Chrome을 띄웁니다. Chrome 136부터는 평소 쓰는 프로필에서 원격 디버깅을 켤 수 없기 때문입니다. 필요한 로그인은 이 프로필에서 한 번만 하면 유지됩니다. 위치를 바꾸려면 환경 변수 `VDEV_PROFILE`에 경로를 지정하세요.
+평소 쓰는 Chrome에 그대로 연결합니다. Chrome 144 이상이 필요하고, 처음 한 번은 원격 디버깅을 켜야 합니다.
 
-직접 띄운 브라우저에 붙을 수도 있습니다.
+1. Chrome 주소창에 `chrome://inspect/#remote-debugging`을 입력합니다.
+2. "Allow remote debugging for this browser instance"를 켭니다.
 
-```powershell
-chrome --remote-debugging-port=9222 --user-data-dir=C:\chrome-dev
-vdev
-```
+그다음부터는 vdev를 실행할 때마다 Chrome이 연결을 허용할지 묻습니다. 허용을 누르면 연결됩니다.
+
+평소 쓰는 Chrome과 분리하려면 `--isolated`를 쓰세요. 전용 프로필(`~/.vdev/chrome-profile`)로 Chrome을 띄우고 허용을 묻지 않습니다. 로그인은 이 프로필에서 따로 해야 하고, 한 번 하면 유지됩니다. 위치를 바꾸려면 환경 변수 `VDEV_PROFILE`에 경로를 지정하세요.
 
 | 옵션 | 설명 |
 |---|---|
-| `--port 9222` | 원격 디버깅 포트 |
-| `--launch [URL]` | 브라우저를 함께 실행. 이미 떠 있으면 URL만 새 탭으로 엶 |
+| `--isolated` | 전용 프로필을 쓰는 브라우저에 연결. 없으면 띄움 |
+| `--port N` | `--remote-debugging-port=N`으로 직접 띄운 브라우저에 연결. 9222번은 지정하지 않아도 먼저 찾음 |
 | `--shell NAME` | 로컬 명령에 쓸 셸. 기본값은 Windows에서 `pwsh`(없으면 `powershell`), Unix에서 `$SHELL`. `bash`, `zsh`, `fish`, `pwsh`, `powershell`을 지원하고 `cmd`는 지원하지 않음 |
 
-> 원격 디버깅 포트가 열려 있는 동안에는 이 PC의 다른 프로그램도 그 브라우저를 조종할 수 있습니다. 전용 프로필에는 개발에 필요한 계정만 로그인하세요.
+> 평소 쓰는 Chrome에 연결한 동안 vdev는 메일이나 은행처럼 로그인된 탭도 모두 다룰 수 있습니다. 직접 실행한 vdev가 아닌데 허용을 묻는다면 거절하세요. `--isolated`나 `--port`로 쓰는 브라우저는 허용을 묻지 않으므로, 이 PC의 다른 프로그램도 조종할 수 있습니다. 그 브라우저에는 개발에 필요한 계정만 로그인하세요.
 
 ## 키
 
@@ -103,4 +104,4 @@ DOM과 CSS 편집, JS 중단점, 요청 가로채기, iframe 내부 탐색, WebS
 cargo test
 ```
 
-통합 테스트는 설치된 Chrome을 headless로 띄웁니다. 창이 뜨는 `--launch` 테스트는 `cargo test -- --ignored`로 따로 돌립니다. 구조는 단순합니다. `app`은 I/O가 없는 상태 머신이라 `Msg`를 받아 `Effect`를 돌려주고, `effects`가 그것을 브라우저와 셸에서 실행합니다. `ui`는 상태를 그리기만 합니다.
+통합 테스트는 설치된 Chrome을 headless로 띄웁니다. 창이 뜨는 `--isolated` 테스트는 `cargo test -- --ignored`로 따로 돌립니다. 구조는 단순합니다. `app`은 I/O가 없는 상태 머신이라 `Msg`를 받아 `Effect`를 돌려주고, `effects`가 그것을 브라우저와 셸에서 실행합니다. `ui`는 상태를 그리기만 합니다.

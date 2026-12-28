@@ -14,7 +14,6 @@ use vdev::app::popup::Popup;
 use vdev::app::styles::StyleKind;
 use vdev::app::{App, Destination, Effect, ExportItem, Msg};
 use vdev::cdp::browser::Target;
-use vdev::cdp::client::Client;
 use vdev::effects::{Runner, system_clipboard};
 use vdev::shell::run::Shell;
 
@@ -46,7 +45,8 @@ impl Session {
         routes.push(("/", "text/html; charset=utf-8", html.into()));
         let port = serve(routes).await;
         let permit = TABS.acquire().await.unwrap();
-        let target = chrome.tab("about:blank").await;
+        let browser = chrome.browser().await;
+        let target = browser.new_tab("about:blank").await.unwrap();
         let (tx, messages) = unbounded_channel();
         let copied = Arc::new(Mutex::new(Vec::new()));
         let sink = copied.clone();
@@ -54,7 +54,7 @@ impl Session {
             sink.lock().unwrap().push(text);
             Ok(())
         });
-        let runner = Runner::new(chrome.port, Shell::detect(None).unwrap(), copy, tx);
+        let runner = Runner::new(browser, Shell::detect(None).unwrap(), copy, tx);
         let mut session = Session { app: App::new(), runner, messages, copied, chrome, _permit: permit };
         session.attach(target).await;
         // 연결한 뒤에 열어야 첫 요청부터 기록된다.
@@ -215,8 +215,8 @@ async fn highlights_the_selected_element_in_the_browser() {
     let mut s =
         Session::open("<style>div{margin:40px;padding:20px;border:5px solid}</style><div id=box>x</div>")
             .await;
-    let ws_url = s.app.target.as_ref().unwrap().ws_url.clone();
-    let camera = Client::connect(&ws_url, |_| {}, |_| {}).await.unwrap();
+    let id = s.app.target.as_ref().unwrap().id.clone();
+    let camera = s.chrome.browser().await.attach(&id, |_| {}, |_| {}).await.unwrap();
     let shoot = async || {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let png = camera.send("Page.captureScreenshot", serde_json::json!({})).await.unwrap();

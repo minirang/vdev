@@ -1,12 +1,15 @@
 #![allow(dead_code)]
 
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use vdev::cdp::browser::{Target, find_browser, new_tab};
+use tokio::sync::watch;
+use vdev::cdp::browser::{Browser, Endpoint, Target, find_browser};
 
 /// 동시에 도는 테스트가 함께 쓰는 headless Chrome. 테스트마다 새 탭을 연다.
 pub struct TestChrome {
@@ -54,7 +57,15 @@ impl TestChrome {
     }
 
     pub async fn tab(&self, url: &str) -> Target {
-        new_tab(self.port, url).await.unwrap()
+        self.browser().await.new_tab(url).await.unwrap()
+    }
+
+    pub async fn browser(&self) -> Browser {
+        Browser::connect(Endpoint::Port(self.port)).await.unwrap()
+    }
+
+    pub fn profile(&self) -> &Path {
+        self.profile.as_ref().unwrap().path()
     }
 
     pub async fn close_tab(&self, id: String) {
@@ -78,6 +89,65 @@ impl Drop for TestChrome {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+/// 사용자가 원격 디버깅을 허용해 둔 평소 Chrome을 흉내 낸다. `/json`은 404이고,
+/// 허용하기 전에는 WebSocket 요청에 답하지 않는다.
+pub struct Guarded {
+    pub profile: TempDir,
+    pub connections: Arc<AtomicUsize>,
+    allowed: watch::Sender<bool>,
+    address: String,
+}
+
+impl Guarded {
+    /// 아직 원격 디버깅을 켜지 않은 상태로 시작한다.
+    pub async fn start(chrome: &TestChrome) -> Guarded {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let file = std::fs::read_to_string(chrome.profile().join("DevToolsActivePort")).unwrap();
+        let path = file.lines().nth(1).unwrap();
+        let address = format!("{}\n{path}", listener.local_addr().unwrap().port());
+        let (allowed, permission) = watch::channel(false);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (count, port) = (connections.clone(), chrome.port);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (mut permission, count) = (permission.clone(), count.clone());
+                tokio::spawn(async move {
+                    let mut request = vec![0; 4096];
+                    match socket.peek(&mut request).await {
+                        Ok(n @ 1..) if request[..n].starts_with(b"GET /json") => {
+                            let _ = socket.read(&mut request).await;
+                            let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                            let _ = socket.write_all(reply).await;
+                            return;
+                        }
+                        Ok(1..) => {}
+                        _ => return,
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if permission.wait_for(|allowed| *allowed).await.is_err() {
+                        return;
+                    }
+                    let mut chrome = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut socket, &mut chrome) => {}
+                        _ = permission.wait_for(|allowed| !*allowed) => {}
+                    }
+                });
+            }
+        });
+        Guarded { profile: tempfile::tempdir().unwrap(), connections, allowed, address }
+    }
+
+    pub fn enable(&self) {
+        std::fs::write(self.profile.path().join("DevToolsActivePort"), &self.address).unwrap();
+    }
+
+    /// `false`면 열린 연결도 끊는다.
+    pub fn allow(&self, allowed: bool) {
+        self.allowed.send(allowed).unwrap();
     }
 }
 

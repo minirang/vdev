@@ -9,7 +9,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use vdev::app::{App, Effect, Msg, Outcome};
-use vdev::cdp::browser::{launch, list_targets, normalize_url};
+use vdev::cdp::browser::{Browser, Endpoint, connect_any, connect_isolated, normalize_url};
 use vdev::effects::{Runner, system_clipboard};
 use vdev::input::burst::Burst;
 use vdev::shell::run::Shell;
@@ -19,12 +19,14 @@ use vdev::ui;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// 브라우저의 원격 디버깅 포트
-    #[arg(long, default_value_t = 9222)]
-    port: u16,
-    /// vdev 전용 프로필로 브라우저를 실행한다. 이미 떠 있으면 URL만 새 탭으로 연다
-    #[arg(long, value_name = "URL", num_args = 0..=1)]
-    launch: Option<Option<String>>,
+    /// 새 탭으로 열 주소. 없으면 열려 있는 탭 중에서 고른다
+    url: Option<String>,
+    /// 평소 쓰는 브라우저 대신 vdev 전용 프로필을 쓰는 브라우저에 연결한다. 없으면 띄운다
+    #[arg(long, conflicts_with = "port")]
+    isolated: bool,
+    /// --remote-debugging-port로 띄운 브라우저에 연결한다
+    #[arg(long)]
+    port: Option<u16>,
     /// sh`...`와 :!에 쓸 셸. 기본값은 Windows에서 pwsh, Unix에서 $SHELL
     #[arg(long, value_name = "NAME")]
     shell: Option<String>,
@@ -49,23 +51,26 @@ fn main() -> ExitCode {
 
 async fn run(args: Args) -> anyhow::Result<()> {
     let shell = Shell::detect(args.shell.as_deref())?;
-    let opened = match &args.launch {
-        Some(url) => launch(args.port, url.is_some()).await?,
-        None => None,
+    let browser = match args.port {
+        Some(port) => Browser::connect(Endpoint::Port(port)).await?,
+        None if args.isolated => connect_isolated().await?,
+        None => connect_any(&|text: &str| eprintln!("{text}")).await?,
     };
-    let mut targets = list_targets(args.port).await?;
+    let mut targets = browser.tabs().await?;
+    let only_blank = targets.len() == 1 && ["about:blank", "chrome://newtab/"].contains(&&*targets[0].url);
+    if args.url.is_some() && !only_blank {
+        targets = vec![browser.new_tab("about:blank").await?];
+    }
 
     let (tx, messages) = unbounded_channel();
-    let runner = Runner::new(args.port, shell, system_clipboard(), tx.clone());
+    let runner = Runner::new(browser, shell, system_clipboard(), tx.clone());
     let mut app = App::new();
-    app.start_url = args.launch.flatten().map(|url| normalize_url(&url));
+    app.start_url = args.url.map(|url| normalize_url(&url));
     let mut effects = Vec::new();
-    match opened {
-        Some(target) => effects = app.attach(target),
-        None if targets.len() == 1 => effects = app.attach(targets.remove(0)),
-        None => {
-            app.update(Msg::Done { conn: app.conn, outcome: Outcome::Tabs(Ok(targets)) });
-        }
+    if targets.len() == 1 {
+        effects = app.attach(targets.remove(0));
+    } else {
+        app.update(Msg::Done { conn: app.conn, outcome: Outcome::Tabs(Ok(targets)) });
     }
 
     let mut terminal = ratatui::try_init()?;
