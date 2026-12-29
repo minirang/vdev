@@ -202,7 +202,8 @@ fn document_updated_reloads() {
     let mut app = app();
     keys(&mut app, "jjj");
     assert_eq!(event(&mut app, "DOM.documentUpdated", json!({})), [Effect::LoadDocument]);
-    assert_eq!(done(&mut app, Outcome::Document(Ok(document()))), [Effect::Highlight(1)]);
+    let effects = done(&mut app, Outcome::Document(Ok(document())));
+    assert!(matches!(effects[..], [Effect::Restore { root: 9, .. }, Effect::Highlight(1)]), "{effects:?}");
 }
 
 #[test]
@@ -853,7 +854,7 @@ fn shows_source_files_with_line_numbers() {
     keys(&mut app, "4");
     let file = Resource { frame: "t".into(), url: "http://a/x.js".into(), kind: "Script".into(), size: 1 };
     done(&mut app, Outcome::Sources(Ok(vec![file.clone()])));
-    let item = ExportItem::Resource { resource: file.clone(), request: None };
+    let item = ExportItem::Resource { resource: file.clone(), sheet: None, request: None };
     assert_eq!(keys(&mut app, "<CR>"), [Effect::Export { item, to: Destination::Popup }]);
     done(&mut app, Outcome::Exported(Ok(Exported::Output("a\nb".into()))));
     assert_eq!(pager(&app).lines, ["  1 │ a", "  2 │ b"]);
@@ -906,7 +907,7 @@ fn rule() -> Outcome {
     let inline = json!({ "styleSheetId": "i", "range": { "startLine": 0, "startColumn": 0, "endLine": 0, "endColumn": 0 },
         "cssText": "", "cssProperties": [] });
     let rule = json!({ "matchingSelectors": [0], "rule": { "origin": "regular", "style": style,
-        "selectorList": { "selectors": [{ "text": ".a" }] } } });
+        "selectorList": { "text": ".a, .b", "selectors": [{ "text": ".a", "range": at(0, 2) }, { "text": ".b", "range": at(4, 6) }] } } });
     let browser = json!({ "rule": { "origin": "user-agent", "selectorList": { "text": "html" },
         "style": { "cssProperties": [{ "name": "display", "value": "block" }] } } });
     let matched = json!({ "inlineStyle": inline, "matchedCSSRules": [browser, rule] });
@@ -1090,8 +1091,6 @@ fn edits_storage_values() {
     done(&mut app, Outcome::Storage(rows.to_vec()));
     let set = Effect::SetStorage { origin: "http://a".into(), item: item(Area::Local, "21") };
     assert_eq!(keys(&mut app, "e2<C-s>"), [set]);
-    assert_eq!(keys(&mut app, "je"), []);
-    assert!(app.status_is_error, "cookies cannot be edited");
 }
 
 #[test]
@@ -1107,4 +1106,232 @@ fn the_styles_pane_keeps_its_place_for_the_same_element() {
     let Outcome::Styles { matched, box_model, .. } = rule() else { unreachable!() };
     done(&mut app, Outcome::Styles { node: 2, matched, box_model });
     assert_eq!(app.styles_scroll, 0);
+}
+
+#[test]
+fn edits_selectors() {
+    let mut app = styled();
+    keys(&mut app, "jj<CR>");
+    assert_eq!((app.mode, app.prompt.text()), (Mode::Edit, ".a, .b"));
+    assert_eq!(keys(&mut app, "<CR>"), [], "nothing changed");
+    let range = json!({ "startLine": 2, "startColumn": 0, "endLine": 2, "endColumn": 6 });
+    let edit = Edit::Selector { sheet: "s".into(), range, selector: ".c".into() };
+    assert_eq!(keys(&mut app, "<CR><C-u>.c<CR>"), [Effect::Edit(edit)]);
+    let mut app = styled();
+    keys(&mut app, "<CR>");
+    assert_eq!(app.prompt.text(), "", "element.style has no selector, so this adds a declaration");
+}
+
+#[test]
+fn adds_a_rule_and_goes_to_it() {
+    let mut app = app();
+    done(&mut app, Outcome::Attributes(vec![(1, json!(["class", "x y:z"]))]));
+    keys(&mut app, "s");
+    done(&mut app, rule());
+    keys(&mut app, "o");
+    assert_eq!(app.prompt.text(), "html.x.y\\:z");
+    let effects = keys(&mut app, "<C-u>.b<CR>");
+    assert_eq!(effects, [Effect::Edit(Edit::Rule { frame: "t".into(), selector: ".b".into() })]);
+    edited(&mut app, effects);
+    let Outcome::Styles { mut matched, box_model, .. } = rule() else { unreachable!() };
+    let range = json!({ "startLine": 0, "startColumn": 4, "endLine": 0, "endColumn": 4 });
+    let style = json!({ "styleSheetId": "new", "range": range, "cssText": "", "cssProperties": [] });
+    let added =
+        json!({ "rule": { "origin": "inspector", "style": style, "selectorList": { "text": ".b" } } });
+    matched["matchedCSSRules"].as_array_mut().unwrap().insert(1, added);
+    done(&mut app, Outcome::Styles { node: 1, matched, box_model });
+    assert_eq!(css(keys(&mut app, "atop: 0<CR>")), ("new".into(), "top: 0;".into()));
+}
+
+#[test]
+fn edits_cookies() {
+    let mut app = app();
+    keys(&mut app, "5");
+    let item = StorageItem { area: Area::Cookies, scope: Some(("a".into(), "/".into())), ..stored("k") };
+    done(&mut app, Outcome::Storage(vec![StorageRow::Item(item.clone())]));
+    assert_eq!(keys(&mut app, "e"), [Effect::LoadCookie(item)]);
+    let old = json!({ "name": "k" });
+    done(&mut app, Outcome::Cookie(Ok((old.clone(), "k=1".into()))));
+    let set = |original: &str, text: &str, old| Effect::SetCookie {
+        page: "http://a/".into(),
+        old,
+        original: original.into(),
+        text: text.into(),
+    };
+    assert_eq!(keys(&mut app, "x<C-s>"), [set("k=1", "xk=1", old)]);
+    keys(&mut app, "a");
+    assert_eq!(keys(&mut app, "n=2<CR>"), [set("", "n=2", Value::Null)]);
+}
+
+#[test]
+fn adds_storage_items() {
+    let mut app = app();
+    keys(&mut app, "5");
+    done(&mut app, Outcome::Storage(vec![StorageRow::Header(Area::Local, 0)]));
+    keys(&mut app, "a");
+    let item = StorageItem { value: "v=1".into(), ..stored("k") };
+    assert_eq!(keys(&mut app, "k=v=1<CR>"), [Effect::SetStorage { origin: "http://a".into(), item }]);
+    assert_eq!(keys(&mut app, "ax<CR>"), []);
+    assert!(app.status_is_error && app.mode == Mode::Edit && app.prompt.text() == "x");
+}
+
+// --- 실시간 갱신 ---
+
+#[test]
+fn the_tab_list_follows_the_browser() {
+    let mut app = app();
+    assert_eq!(app.update(Msg::TabsChanged), [], "nobody is looking");
+    let list = |ids: &[&str]| ids.iter().map(|id| target(id)).collect::<Vec<_>>();
+    done(&mut app, Outcome::Tabs(Ok(list(&["a", "b", "c"]))));
+    keys(&mut app, "gg/제목<CR>");
+    let ids = |app: &App| match &app.popup {
+        Some(Popup::Tabs { targets, cursor, .. }) => {
+            (targets.iter().map(|t| t.id.clone()).collect::<String>(), targets[*cursor].id.clone())
+        }
+        _ => panic!("expected the tab list"),
+    };
+    assert_eq!(ids(&app).1, "b");
+    assert_eq!(app.update(Msg::TabsChanged), [Effect::RefreshTabs]);
+    assert_eq!(app.update(Msg::TabsChanged), [], "waits for the answer");
+    let effects = done(&mut app, Outcome::TabsRefreshed(list(&["d", "c", "b"])));
+    assert_eq!(effects, [Effect::RefreshTabs], "something changed meanwhile");
+    assert_eq!(ids(&app), ("bcd".into(), "b".into()), "rows keep their order");
+    done(&mut app, Outcome::TabsRefreshed(list(&["d", "c"])));
+    assert_eq!(ids(&app), ("cd".into(), "c".into()));
+    done(&mut app, Outcome::TabsRefreshed(vec![]));
+    assert!(app.popup.is_none() && app.status_is_error);
+}
+
+#[test]
+fn an_open_node_follows_the_page() {
+    let mut app = app();
+    keys(&mut app, "v");
+    done(&mut app, Outcome::Exported(Ok(Exported::Output("old".into()))));
+    let changed = |app: &mut App| {
+        event(app, "DOM.attributeModified", json!({ "nodeId": 4, "name": "class", "value": "x" }))
+    };
+    let refresh = || Effect::Refresh(ExportItem::OuterHtml(1));
+    let answer = |text: &str| Outcome::Refreshed { item: ExportItem::OuterHtml(1), result: Ok(text.into()) };
+    assert_eq!(changed(&mut app), [refresh()]);
+    assert_eq!(changed(&mut app), []);
+    assert_eq!(done(&mut app, answer("new")), [], "at most one immediate refresh per second");
+    assert_eq!(pager(&app).lines, ["new"]);
+    assert_eq!(app.update(Msg::Tick), [refresh()]);
+    keys(&mut app, "q?");
+    done(&mut app, answer("late"));
+    assert!(pager(&app).text.contains("Elements"), "a late answer must not replace another screen");
+}
+
+#[test]
+fn open_files_and_the_file_list_follow_the_page() {
+    let mut app = app();
+    keys(&mut app, "4");
+    let file =
+        Resource { frame: "t".into(), url: "http://a/x.css".into(), kind: "Stylesheet".into(), size: 1 };
+    done(&mut app, Outcome::Sources(Ok(vec![file.clone()])));
+    assert_eq!(app.update(Msg::Tick), []);
+    let header = json!({ "header": { "styleSheetId": "s", "sourceURL": "http://a/x.css" } });
+    event(&mut app, "CSS.styleSheetAdded", header);
+    assert_eq!(app.update(Msg::Tick), [Effect::LoadSources]);
+    done(&mut app, Outcome::Sources(Ok(vec![file.clone()])));
+    let item = ExportItem::Resource { resource: file, sheet: Some("s".into()), request: None };
+    assert_eq!(keys(&mut app, "<CR>"), [Effect::Export { item: item.clone(), to: Destination::Popup }]);
+    done(&mut app, Outcome::Exported(Ok(Exported::Output("a".into()))));
+    let effects = event(&mut app, "CSS.styleSheetChanged", json!({ "styleSheetId": "s" }));
+    assert_eq!(effects, [Effect::Refresh(item.clone())]);
+    done(&mut app, Outcome::Refreshed { item, result: Ok("b".into()) });
+    assert_eq!(pager(&app).lines, ["  1 │ b"]);
+}
+
+#[test]
+fn an_open_storage_value_follows_the_page() {
+    let mut app = app();
+    keys(&mut app, "5");
+    let rows = |value: &str| {
+        Outcome::Storage(vec![StorageRow::Item(StorageItem { value: value.into(), ..stored("k") })])
+    };
+    done(&mut app, rows("1"));
+    keys(&mut app, "<CR>");
+    assert_eq!(app.update(Msg::Tick).len(), 1);
+    done(&mut app, rows("2"));
+    assert_eq!(pager(&app).lines, ["2"]);
+}
+
+#[test]
+fn styles_follow_changes_elsewhere() {
+    let mut app = styled();
+    let changed = json!({ "nodeId": 2, "name": "class", "value": "x" });
+    assert_eq!(event(&mut app, "DOM.attributeModified", changed), [Effect::LoadStyles(1)]);
+    keys(&mut app, "jjj");
+    let Outcome::Styles { mut matched, box_model, .. } = rule() else { unreachable!() };
+    let above = json!({ "rule": { "origin": "regular", "selectorList": { "text": ".new" },
+        "style": { "cssProperties": [{ "name": "top", "value": "0" }] } } });
+    matched["matchedCSSRules"].as_array_mut().unwrap().push(above);
+    done(&mut app, Outcome::Styles { node: 1, matched, box_model });
+    assert!(matches!(app.popup, Some(Popup::Styles { cursor: 6, .. })), "stays on the same declaration");
+    assert_eq!(app.update(Msg::Tick), [Effect::LoadStyles(1)], "sizes change without any event");
+}
+
+#[test]
+fn a_reload_keeps_the_selection() {
+    let mut app = app();
+    let page = || {
+        let mut page = document();
+        page["root"]["documentURL"] = "http://a/".into();
+        Outcome::Document(Ok(page))
+    };
+    done(&mut app, page());
+    keys(&mut app, "jjjs");
+    let selector = "html > body > ul".to_string();
+    event(&mut app, "DOM.documentUpdated", json!({}));
+    assert!(app.popup.is_none());
+    let restore = Effect::Restore { root: 9, selector: selector.clone() };
+    assert!(done(&mut app, page()).contains(&restore));
+    assert_eq!(done(&mut app, Outcome::Restored(None)), []);
+    assert_eq!(app.update(Msg::Tick), [restore], "scripts may add it later");
+    done(&mut app, Outcome::Restored(Some(4)));
+    assert_eq!(app.dom.selected, 4);
+    assert!(matches!(app.popup, Some(Popup::Styles { .. })));
+    keys(&mut app, "q");
+    assert_eq!(app.update(Msg::Tick), []);
+
+    event(&mut app, "DOM.documentUpdated", json!({}));
+    done(&mut app, page());
+    keys(&mut app, "j");
+    done(&mut app, Outcome::Restored(Some(4)));
+    assert_eq!(app.dom.selected, 2, "the user has moved on");
+}
+
+#[test]
+fn another_page_does_not_restore_the_selection() {
+    let mut app = app();
+    keys(&mut app, "jjj");
+    event(&mut app, "DOM.documentUpdated", json!({}));
+    let mut page = document();
+    page["root"]["documentURL"] = "http://b/".into();
+    assert_eq!(done(&mut app, Outcome::Document(Ok(page))), [Effect::Highlight(1)]);
+}
+
+/// Chrome은 새 문서에서 노드 번호를 처음부터 다시 쓴다.
+#[test]
+fn a_reload_never_leaves_an_old_node_number_in_use() {
+    let mut app = app();
+    keys(&mut app, "e");
+    done(&mut app, Outcome::Html { node: 1, result: Ok("<html>".into()) });
+    keys(&mut app, "x");
+    event(&mut app, "DOM.documentUpdated", json!({}));
+    assert!(app.mode == Mode::Edit && app.status_is_error, "what was typed is kept");
+    done(&mut app, Outcome::Document(Ok(document())));
+    assert_eq!(keys(&mut app, "<C-s>"), [], "node 1 may be another element now");
+    assert_eq!((app.mode, app.prompt.text()), (Mode::Edit, "x<html>"));
+
+    let mut app = self::app();
+    keys(&mut app, "jjjv");
+    done(&mut app, Outcome::Exported(Ok(Exported::Output("old".into()))));
+    event(&mut app, "DOM.documentUpdated", json!({}));
+    done(&mut app, Outcome::Document(Ok(document())));
+    let refreshes = |effects: &[Effect]| effects.iter().any(|e| matches!(e, Effect::Refresh(_)));
+    assert!(!refreshes(&app.update(Msg::Tick)));
+    let effects = done(&mut app, Outcome::Restored(Some(7)));
+    assert!(effects.contains(&Effect::Refresh(ExportItem::OuterHtml(7))), "{effects:?}");
 }

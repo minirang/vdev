@@ -1,8 +1,8 @@
 //! Sources, Application, Performance에 보여 줄 데이터.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::text::human_size;
+use crate::text::{human_size, origin};
 
 /// 페이지가 읽어 온 파일.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,6 +116,73 @@ pub fn storage_rows(local: &Value, session: &Value, cookies: &Value) -> Vec<Stor
         [StorageRow::Header(area, items.len())].into_iter().chain(items.into_iter().map(StorageRow::Item))
     })
     .collect()
+}
+
+/// 편집기에 띄울 쿠키. `Set-Cookie` 헤더의 속성을 한 줄에 하나씩 적는다.
+pub fn cookie_text(cookie: &Value, now: f64) -> String {
+    let text = |key: &str| cookie[key].as_str().unwrap_or_default();
+    let mut lines = vec![format!("{}={}", text("name"), text("value"))];
+    // 점으로 시작하지 않으면 그 호스트에만 보내는 쿠키다.
+    lines.extend(text("domain").starts_with('.').then(|| format!("Domain={}", text("domain"))));
+    lines.push(format!("Path={}", text("path")));
+    let expires = cookie["expires"].as_f64().filter(|_| cookie["session"] != true);
+    lines.extend(expires.map(|at| format!("Max-Age={}", (at - now).round())));
+    lines.extend((cookie["httpOnly"] == true).then(|| "HttpOnly".into()));
+    lines.extend((cookie["secure"] == true).then(|| "Secure".into()));
+    lines.extend(cookie["sameSite"].as_str().map(|s| format!("SameSite={s}")));
+    lines.join("\n")
+}
+
+/// `cookie_text` 형식을 `Network.setCookie`의 인자로 바꾼다. 적을 수 없는 속성은 `old`에서 가져온다.
+pub fn parse_cookie(text: &str, original: &str, old: &Value, page: &str, now: f64) -> Result<Value, String> {
+    let mut parts = text.split(['\n', ';']).map(str::trim).filter(|p| !p.is_empty());
+    let (name, value) = parts.next().and_then(|p| p.split_once('=')).ok_or("첫 줄에 이름=값을 적으세요")?;
+    let mut cookie = json!({ "name": name.trim(), "value": value.trim(), "path": "/", "secure": false, "httpOnly": false });
+    for key in ["priority", "sourceScheme", "sourcePort", "partitionKey"] {
+        if !old[key].is_null() {
+            cookie[key] = old[key].clone();
+        }
+    }
+    for part in parts {
+        let (key, value) = part.split_once('=').map_or((part, ""), |(k, v)| (k.trim(), v.trim()));
+        match key.to_ascii_lowercase().as_str() {
+            "path" => cookie["path"] = value.into(),
+            "domain" if !value.is_empty() => cookie["domain"] = value.into(),
+            "httponly" => cookie["httpOnly"] = true.into(),
+            "secure" => cookie["secure"] = true.into(),
+            // 고치지 않았으면 만료 시각이 밀리지 않게 원래 값을 쓴다.
+            "max-age" if original.lines().any(|l| l == part) => cookie["expires"] = old["expires"].clone(),
+            "max-age" => {
+                let seconds: f64 = value.parse().map_err(|_| "Max-Age에는 초를 숫자로 적으세요")?;
+                cookie["expires"] = (now + seconds).into();
+            }
+            "samesite" => {
+                let known = ["Strict", "Lax", "None"].into_iter().find(|k| k.eq_ignore_ascii_case(value));
+                cookie["sameSite"] = known.ok_or("SameSite에는 Strict, Lax, None 중 하나를 적으세요")?.into();
+            }
+            _ => return Err(format!("모르는 속성입니다: {key}")),
+        }
+    }
+    if cookie["domain"].is_null() {
+        let page = origin(page);
+        let host = page.split_once("://").map_or("", |(_, host)| host);
+        let host =
+            host.rsplit_once(':').filter(|(_, port)| port.parse::<u16>().is_ok()).map_or(host, |h| h.0);
+        let host = old["domain"].as_str().map_or(host, |d| d.trim_start_matches('.'));
+        let scheme = if cookie["secure"] == true { "https" } else { "http" };
+        cookie["url"] = format!("{scheme}://{host}/").into();
+    }
+    Ok(cookie)
+}
+
+/// 고친 쿠키가 원래 쿠키를 덮어쓰지 않아서 원래 것을 지워야 하는지.
+pub fn cookie_moved(old: &Value, new: &Value) -> bool {
+    let old_domain = old["domain"].as_str().unwrap_or_default();
+    let same_domain = match new["domain"].as_str() {
+        Some(domain) => old_domain.strip_prefix('.') == Some(domain.trim_start_matches('.')),
+        None => !old_domain.starts_with('.'),
+    };
+    !old.is_null() && (old["name"] != new["name"] || old["path"] != new["path"] || !same_domain)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -234,7 +301,30 @@ fn list(v: &Value) -> &[Value] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn writes_and_reads_cookies() {
+        let old = json!({ "name": "sid", "value": "a=b", "domain": ".x.com", "path": "/p", "expires": 160.4,
+            "session": false, "httpOnly": true, "secure": true, "sameSite": "Lax", "priority": "High" });
+        let text = cookie_text(&old, 100.0);
+        assert_eq!(text, "sid=a=b\nDomain=.x.com\nPath=/p\nMax-Age=60\nHttpOnly\nSecure\nSameSite=Lax");
+        let read = |changed: &str| parse_cookie(changed, &text, &old, "http://x.com:80/q", 200.0);
+        let new = read(&text).unwrap();
+        for key in
+            ["name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite", "priority"]
+        {
+            assert_eq!(new[key], old[key], "{key}");
+        }
+        assert!(!cookie_moved(&old, &new));
+        assert!(cookie_moved(&old, &read("sid=1; path=/p").unwrap()), "it is a host-only cookie now");
+        assert_eq!(read("n=1; max-age=5; samesite=strict").unwrap()["expires"], 205.0);
+        for wrong in ["", "x", "a=1\nBad", "a=1\nMax-Age=x", "a=1\nSameSite=x"] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
+        let new = parse_cookie("n=1;Secure", "", &Value::Null, "http://localhost:3000/a", 0.0).unwrap();
+        assert_eq!((&new["url"], &new["path"]), (&json!("https://localhost/"), &json!("/")));
+        assert!(!cookie_moved(&Value::Null, &new));
+    }
 
     #[test]
     fn lists_readable_resources_of_every_frame() {

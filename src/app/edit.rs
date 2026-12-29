@@ -9,6 +9,8 @@ use super::*;
 /// 이보다 큰 HTML은 한 줄씩 고치기에 너무 크고, 키를 누를 때마다 느려진다.
 const MAX_HTML: usize = 256 << 10;
 
+const NODE_GONE: &str = "페이지가 새로고침되어 고치던 요소가 없습니다. Esc를 두 번 누르고 다시 고르세요";
+
 /// 브라우저가 되돌릴 수 있는 수정.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -17,6 +19,17 @@ pub enum Edit {
         sheet: String,
         range: Value,
         text: String,
+    },
+    /// `range`에 있는 선택자를 바꾼다.
+    Selector {
+        sheet: String,
+        range: Value,
+        selector: String,
+    },
+    /// 빈 규칙을 새로 넣는다.
+    Rule {
+        frame: String,
+        selector: String,
     },
     Html {
         node: NodeId,
@@ -34,10 +47,25 @@ pub(super) enum Editing {
         block: Arc<Block>,
         span: Option<Range<usize>>,
     },
-    Html(NodeId),
+    Selector {
+        sheet: String,
+        range: Value,
+    },
+    Rule,
+    /// 새로고침으로 노드가 사라졌으면 `None`.
+    Html(Option<NodeId>),
     Storage {
         origin: String,
         item: StorageItem,
+    },
+    Cookie {
+        page: String,
+        old: Value,
+    },
+    /// 새 스토리지 항목이나 쿠키.
+    Item {
+        page: String,
+        area: Area,
     },
 }
 
@@ -81,12 +109,23 @@ pub struct Editor<'a> {
 impl App {
     fn begin_edit(&mut self, what: Editing, text: &str) {
         self.mode = Mode::Edit;
-        self.prompt.multiline = !matches!(what, Editing::Declaration { .. });
+        self.prompt.multiline =
+            matches!(what, Editing::Html(_) | Editing::Storage { .. } | Editing::Cookie { .. });
         self.prompt.set(text);
         if self.prompt.multiline {
             self.prompt.move_to_start();
         }
         self.editing = Some(Session { what, original: text.into(), top: 0, leaving: false });
+    }
+
+    /// 입력 줄 앞에 보일 이름.
+    pub fn edit_name(&self) -> &'static str {
+        match self.editing.as_ref().map(|s| &s.what) {
+            Some(Editing::Selector { .. }) => " SELECTOR ",
+            Some(Editing::Rule) => " NEW RULE ",
+            Some(Editing::Item { .. }) => " 이름=값 ",
+            _ => " STYLE ",
+        }
     }
 
     /// 여러 줄 편집기가 열려 있는지.
@@ -106,6 +145,13 @@ impl App {
         let top = session.top.clamp((cursor.0 + 1).saturating_sub(self.page()), cursor.0);
         let rows = ranges.into_iter().map(|r| &self.prompt.text()[r]).collect();
         Some(Editor { rows, top, cursor })
+    }
+
+    pub(super) fn lose_edited_node(&mut self) {
+        if let Some(Session { what: Editing::Html(node), .. }) = &mut self.editing {
+            *node = None;
+            self.error(NODE_GONE);
+        }
     }
 
     pub(super) fn keep_editor_top(&mut self) {
@@ -157,7 +203,13 @@ impl App {
             return vec![];
         }
         match session.what {
-            Editing::Html(node) => {
+            Editing::Html(None) => {
+                self.begin_edit(Editing::Html(None), &text);
+                self.editing.as_mut().unwrap().original.clear();
+                self.error(NODE_GONE);
+                vec![]
+            }
+            Editing::Html(Some(node)) => {
                 self.remember_place(node);
                 vec![Effect::Edit(Edit::Html { node, html: text })]
             }
@@ -165,7 +217,12 @@ impl App {
                 self.notice(format!("고쳤습니다: {}", item.key));
                 vec![Effect::SetStorage { origin, item: StorageItem { value: text, ..item } }]
             }
-            Editing::Declaration { .. } => vec![],
+            Editing::Cookie { page, old } => {
+                vec![Effect::SetCookie { page, old, original: session.original, text }]
+            }
+            Editing::Declaration { .. } | Editing::Selector { .. } | Editing::Rule | Editing::Item { .. } => {
+                vec![]
+            }
         }
     }
 
@@ -186,14 +243,36 @@ impl App {
                     }
                 };
                 if item.area == Area::Cookies {
-                    self.error("쿠키는 고칠 수 없습니다. i를 눌러 document.cookie로 바꾸세요");
-                } else if let Some(target) = &self.target {
+                    return vec![Effect::LoadCookie(item)];
+                }
+                if let Some(target) = &self.target {
                     let (origin, value) = (origin(&target.url).into(), item.value.clone());
                     self.begin_edit(Editing::Storage { origin, item }, &value);
                 }
                 vec![]
             }
             _ => self.wrong_view("e", "Elements와 Application"),
+        }
+    }
+
+    pub(super) fn add_item(&mut self) -> Vec<Effect> {
+        let area = match self.storage.get(self.cursor()) {
+            Some(StorageRow::Header(area, _)) => *area,
+            Some(StorageRow::Item(item)) => item.area,
+            None => return vec![],
+        };
+        if let Some(target) = &self.target {
+            let page = target.url.clone();
+            self.begin_edit(Editing::Item { page, area }, "");
+        }
+        vec![]
+    }
+
+    pub(super) fn open_cookie(&mut self, old: Value, text: String) {
+        let waiting = self.mode == Mode::Normal && self.popup.is_none() && self.view == View::Application;
+        if let Some(target) = self.target.as_ref().filter(|_| waiting) {
+            let page = target.url.clone();
+            self.begin_edit(Editing::Cookie { page, old }, &text);
         }
     }
 
@@ -207,7 +286,7 @@ impl App {
             let size = human_size(html.len() as u64);
             return self.error(format!("{size}라서 한 번에 고치기에는 너무 큽니다. 안쪽 요소를 고르세요"));
         }
-        self.begin_edit(Editing::Html(node), &html);
+        self.begin_edit(Editing::Html(Some(node)), &html);
     }
 
     pub(super) fn remove_node(&mut self) -> Vec<Effect> {
@@ -243,7 +322,7 @@ impl App {
     }
 
     pub(super) fn on_edited(&mut self, edit: Edit, result: Result<(), String>) -> Vec<Effect> {
-        let style = matches!(edit, Edit::Style { .. } | Edit::Undo | Edit::Redo);
+        let style = !matches!(edit, Edit::Html { .. } | Edit::Remove(_));
         self.styled = None;
         if style {
             self.positions.in_flight = self.positions.in_flight.saturating_sub(1);
@@ -255,7 +334,7 @@ impl App {
                 && self.mode == Mode::Normal
                 && self.popup.is_none()
             {
-                self.begin_edit(Editing::Html(node), &html);
+                self.begin_edit(Editing::Html(self.dom.contains(node).then_some(node)), &html);
                 self.editing.as_mut().unwrap().original.clear();
             }
             self.error(format!("고치지 못했습니다: {error}"));
@@ -265,7 +344,11 @@ impl App {
             self.undoable += 1;
             self.redoable = 0;
         }
+        if let Edit::Rule { selector, .. } = &edit {
+            self.added_rule = Some(selector.clone());
+        }
         self.notice(match edit {
+            Edit::Rule { .. } => "규칙을 넣었습니다. a로 선언을 추가하세요. u로 되돌리기",
             Edit::Undo => "되돌렸습니다. Ctrl-r로 다시 하기",
             Edit::Redo => "다시 했습니다. u로 되돌리기",
             Edit::Remove(_) => "지웠습니다. u로 되돌리기",
@@ -298,20 +381,36 @@ impl App {
     }
 
     pub(super) fn set_styles(&mut self, node: NodeId, brief: Vec<StyleLine>, all: Vec<StyleLine>) {
-        let first = self.styles_all.is_empty();
+        let (first, own) = (self.styles_all.is_empty(), !self.positions.ready());
         self.styles = brief;
-        self.styles_all = all;
+        let before = std::mem::replace(&mut self.styles_all, all);
         let same = self.styles_of.replace(node) == Some(node);
         let last = self.styles.len().saturating_sub(self.page());
         self.styles_scroll = if same { self.styles_scroll.min(last) } else { 0 };
-        let last = self.styles_all.len().saturating_sub(1);
         if let Some(Popup::Styles { cursor, .. }) = &mut self.popup {
-            *cursor = if first { first_editable(&self.styles_all) } else { (*cursor).min(last) };
+            *cursor = match first {
+                true => first_editable(&self.styles_all),
+                false if own => (*cursor).min(self.styles_all.len().saturating_sub(1)),
+                false => follow_line(&before, &self.styles_all, *cursor),
+            };
         }
         // `styled`가 비었으면 더 새로운 내용을 받아야 한다.
         if self.positions.in_flight == 0 && self.styled.is_some() {
             self.positions.stale = false;
+            if let Some(added) = self.added_rule.take() {
+                let title = format!("{added} {{");
+                let empty = |w: &[StyleLine]| w[0].text == title && w[1].text == "}";
+                let at = self.styles_all.windows(2).position(empty);
+                match (at, &mut self.popup) {
+                    (Some(at), Some(Popup::Styles { cursor, .. })) => *cursor = at,
+                    (None, Some(Popup::Styles { .. })) => {
+                        self.notice("규칙을 넣었지만 이 요소에는 맞지 않습니다. u로 되돌리기");
+                    }
+                    _ => {}
+                }
+            }
         }
+        self.keep_styles_top();
     }
 
     /// 스타일 화면에서 맨 위에 보일 줄.
@@ -362,6 +461,7 @@ impl App {
                 | Action::Delete
                 | Action::Increase
                 | Action::Decrease
+                | Action::NewRule
         );
         match action {
             Action::Undo => return Some(self.history(Edit::Undo)),
@@ -378,6 +478,11 @@ impl App {
             _ if !self.positions.ready() => return Some(vec![]),
             _ => {}
         }
+        if action == Action::NewRule {
+            let selector = self.dom.simple_selector(self.dom.selected).unwrap_or_default();
+            self.begin_edit(Editing::Rule, &selector);
+            return Some(vec![]);
+        }
         let line = self.styles_all.get(cursor)?;
         let Some(block) = line.block.clone() else {
             self.error("페이지에 적힌 스타일만 고칠 수 있습니다. 위쪽 element.style에서 a로 덮어쓰세요");
@@ -385,6 +490,10 @@ impl App {
         };
         let Some(span) = line.span.clone() else {
             match action {
+                Action::Open | Action::Edit if line.selector.is_some() => {
+                    let (range, selector) = line.selector.clone().unwrap();
+                    self.begin_edit(Editing::Selector { sheet: block.sheet.clone(), range }, &selector);
+                }
                 Action::Open | Action::Edit | Action::Add => {
                     self.begin_edit(Editing::Declaration { block, span: None }, "");
                 }
@@ -423,9 +532,52 @@ impl App {
         Some(self.write_block(&block, block.replace(span, &text)))
     }
 
-    pub(super) fn submit_declaration(&mut self, text: &str) -> Vec<Effect> {
+    /// 입력 줄에서 고친 내용을 적용한다.
+    pub(super) fn submit_line(&mut self, text: &str) -> Vec<Effect> {
         let Some(Session { what, original, .. }) = self.editing.take() else { return vec![] };
-        let Editing::Declaration { block, span } = what else { return vec![] };
+        let line = text.trim().replace('\n', " ");
+        match what {
+            Editing::Declaration { block, span } => self.submit_declaration(block, span, original, text),
+            Editing::Selector { .. } | Editing::Rule if line.is_empty() => vec![],
+            Editing::Selector { .. } if line == original => vec![],
+            Editing::Selector { sheet, range } => {
+                self.positions.in_flight += 1;
+                vec![Effect::Edit(Edit::Selector { sheet, range, selector: line })]
+            }
+            Editing::Rule => {
+                let Some(frame) = self.target.as_ref().map(|t| t.id.clone()) else { return vec![] };
+                self.positions.in_flight += 1;
+                vec![Effect::Edit(Edit::Rule { frame, selector: line })]
+            }
+            Editing::Item { .. } if line.is_empty() => vec![],
+            Editing::Item { page, area } => match text.split_once('=').map(|(k, v)| (k.trim(), v)) {
+                None | Some(("", _)) => {
+                    self.begin_edit(Editing::Item { page, area }, text);
+                    self.error("이름=값 형태로 입력하세요");
+                    vec![]
+                }
+                Some(_) if area == Area::Cookies => {
+                    let text = text.into();
+                    vec![Effect::SetCookie { page, old: Value::Null, original: String::new(), text }]
+                }
+                Some((key, value)) => {
+                    let (key, value) = (key.into(), value.into());
+                    let item = StorageItem { area, key, value, scope: None, flags: String::new() };
+                    self.notice(format!("넣었습니다: {}", item.key));
+                    vec![Effect::SetStorage { origin: origin(&page).into(), item }]
+                }
+            },
+            _ => vec![],
+        }
+    }
+
+    fn submit_declaration(
+        &mut self,
+        block: Arc<Block>,
+        span: Option<Range<usize>>,
+        original: String,
+        text: &str,
+    ) -> Vec<Effect> {
         let declaration = text.trim().trim_end_matches([';', ' ']).replace('\n', " ");
         let changed = match (span.clone(), declaration.is_empty()) {
             (None, true) => return vec![],
@@ -447,6 +599,19 @@ impl App {
         self.positions.in_flight += 1;
         vec![Effect::Edit(Edit::Style { sheet: block.sheet.clone(), range: block.range.clone(), text })]
     }
+}
+
+/// 페이지가 바꾼 목록에서 커서가 있던 줄을 찾는다. 가까운 것을 고른다.
+fn follow_line(before: &[StyleLine], after: &[StyleLine], cursor: usize) -> usize {
+    let last = after.len().saturating_sub(1);
+    let Some(old) = before.get(cursor).filter(|_| before.len() != after.len()) else {
+        return cursor.min(last);
+    };
+    let same = after.iter().enumerate().filter(|(_, l)| l.text == old.text && l.source == old.source);
+    // 뒤쪽 줄은 아래로 밀리거나 당겨진 만큼 함께 움직인다.
+    let from_end = (cursor + after.len()).saturating_sub(before.len());
+    let nearest = same.min_by_key(|(n, _)| n.abs_diff(cursor).min(n.abs_diff(from_end)));
+    nearest.map_or(cursor.min(last), |(n, _)| n)
 }
 
 fn first_editable(lines: &[StyleLine]) -> usize {

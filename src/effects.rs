@@ -16,12 +16,15 @@ use crate::app::console::{ConsoleEntry, entry_from_evaluate};
 use crate::app::dom::NodeId;
 use crate::app::edit::Edit;
 use crate::app::network::to_curl;
-use crate::app::panels::{Area, resources, storage_rows};
+use crate::app::panels::{
+    Area, StorageItem, cookie_moved, cookie_text, parse_cookie, resources, storage_rows,
+};
 use crate::app::popup::Body;
 use crate::app::{Destination, Effect, ExportItem, Exported, Msg, Outcome};
 use crate::cdp::browser::{Browser, Target};
 use crate::cdp::client::{CdpError, Client};
 use crate::shell::run::{SHELL_TIMEOUT, Shell, expand};
+use crate::text::origin;
 
 pub type CopyFn = Box<dyn FnMut(String) -> Result<(), String> + Send>;
 
@@ -97,6 +100,14 @@ pub struct Runner {
 
 impl Runner {
     pub fn new(browser: Browser, shell: Shell, copy: CopyFn, tx: UnboundedSender<Msg>) -> Runner {
+        let (watched, changes) = (browser.clone(), tx.clone());
+        tokio::spawn(async move {
+            watched
+                .watch_tabs(move || {
+                    let _ = changes.send(Msg::TabsChanged);
+                })
+                .await;
+        });
         Runner {
             browser,
             shell,
@@ -192,6 +203,22 @@ impl Runner {
                     reporter.send(load_storage(&client, &origin).await);
                 });
             }
+            Effect::LoadCookie(item) => {
+                let client = self.client();
+                tokio::spawn(
+                    async move { reporter.send(Outcome::Cookie(find_cookie(&client, &item).await)) },
+                );
+            }
+            Effect::SetCookie { page, old, original, text } => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    match set_cookie(&client, &page, &old, &original, &text).await {
+                        Ok(name) => reporter.send(Outcome::Done(format!("쿠키를 저장했습니다: {name}"))),
+                        Err(error) => reporter.send(Outcome::Failed(format!("저장하지 못했습니다: {error}"))),
+                    }
+                    reporter.send(load_storage(&client, origin(&page)).await);
+                });
+            }
             Effect::LoadHtml(node) => {
                 self.call("DOM.getOuterHTML", json!({ "nodeId": node }), move |result| {
                     let html = |r: Value| r["outerHTML"].as_str().unwrap_or_default().to_string();
@@ -283,6 +310,33 @@ impl Runner {
                     };
                     reporter.send(Outcome::Exported(result.await));
                 });
+            }
+            Effect::RefreshTabs => {
+                let browser = self.browser.clone();
+                tokio::spawn(async move {
+                    match browser.tabs().await {
+                        Ok(tabs) => reporter.send(Outcome::TabsRefreshed(tabs)),
+                        Err(error) => reporter.send(Outcome::Tabs(Err(format!("{error:#}")))),
+                    }
+                });
+            }
+            Effect::Refresh(item) => {
+                let (client, shell) = (self.client(), self.shell.clone());
+                tokio::spawn(async move {
+                    let content = resolve(client, &shell, item.clone()).await;
+                    let result = content.map(|c| String::from_utf8_lossy(&c).into_owned());
+                    reporter.send(Outcome::Refreshed { item, result });
+                });
+            }
+            Effect::Restore { root, selector } => {
+                self.call(
+                    "DOM.querySelector",
+                    json!({ "nodeId": root, "selector": selector }),
+                    move |result| {
+                        let node = result.ok().and_then(|r| r["nodeId"].as_i64()).filter(|n| *n > 0);
+                        reporter.send(Outcome::Restored(node));
+                    },
+                );
             }
             Effect::ListTabs => {
                 let browser = self.browser.clone();
@@ -444,6 +498,10 @@ async fn send(client: &Option<Client>, method: &str, params: Value) -> Result<Va
 /// 페이지를 고친다. 수정마다 표시를 남겨 하나씩 되돌릴 수 있게 한다.
 async fn apply(client: &Option<Client>, edit: &Edit) -> Result<(), CdpError> {
     let (method, params) = match edit {
+        Edit::Selector { sheet, range, selector } => {
+            ("CSS.setRuleSelector", json!({ "styleSheetId": sheet, "range": range, "selector": selector }))
+        }
+        Edit::Rule { .. } => ("", Value::Null),
         Edit::Undo => ("DOM.undo", json!({})),
         Edit::Redo => ("DOM.redo", json!({})),
         Edit::Remove(node) => ("DOM.removeNode", json!({ "nodeId": node })),
@@ -456,7 +514,62 @@ async fn apply(client: &Option<Client>, edit: &Edit) -> Result<(), CdpError> {
     if !matches!(edit, Edit::Undo | Edit::Redo) {
         send(client, "DOM.markUndoableState", json!({})).await?;
     }
+    if let Edit::Rule { frame, selector } = edit {
+        return add_rule(client, frame, selector).await;
+    }
     send(client, method, params).await.map(|_| ())
+}
+
+/// DevTools처럼 페이지의 파일은 두고, 따로 만든 스타일시트 끝에 넣는다.
+async fn add_rule(client: &Option<Client>, frame: &str, selector: &str) -> Result<(), CdpError> {
+    let sheet =
+        send(client, "CSS.createStyleSheet", json!({ "frameId": frame })).await?["styleSheetId"].take();
+    let text = send(client, "CSS.getStyleSheetText", json!({ "styleSheetId": sheet })).await?;
+    let text = text["text"].as_str().unwrap_or_default();
+    let (line, column) = (text.matches('\n').count(), text.rsplit('\n').next().unwrap_or(text));
+    let column = column.encode_utf16().count();
+    let location = json!({ "startLine": line, "startColumn": column, "endLine": line, "endColumn": column });
+    let rule = json!({ "styleSheetId": sheet, "ruleText": format!("{selector} {{}}"), "location": location });
+    send(client, "CSS.addRule", rule).await.map(|_| ())
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+async fn find_cookie(client: &Option<Client>, item: &StorageItem) -> Result<(Value, String), String> {
+    let mut reply = send(client, "Network.getCookies", json!({})).await.map_err(|e| e.to_string())?;
+    let same = |c: &&mut Value| {
+        let scope = item.scope.as_ref().is_some_and(|(d, p)| c["domain"] == **d && c["path"] == **p);
+        c["name"] == *item.key && scope
+    };
+    let found = reply["cookies"].as_array_mut().and_then(|all| all.iter_mut().find(same)).map(Value::take);
+    let cookie = found.ok_or("그 사이에 쿠키가 사라졌습니다")?;
+    let text = cookie_text(&cookie, now());
+    Ok((cookie, text))
+}
+
+/// 저장한 쿠키의 이름을 돌려준다.
+async fn set_cookie(
+    client: &Option<Client>,
+    page: &str,
+    old: &Value,
+    original: &str,
+    text: &str,
+) -> Result<String, String> {
+    let cookie = parse_cookie(text, original, old, page, now())?;
+    let reply = send(client, "Network.setCookie", cookie.clone()).await.map_err(|e| e.to_string())?;
+    if reply["success"] == false {
+        return Err("브라우저가 이 쿠키를 받지 않았습니다. 도메인과 Secure, SameSite를 확인하세요".into());
+    }
+    if cookie_moved(old, &cookie) {
+        let mut gone = json!({ "name": old["name"], "domain": old["domain"], "path": old["path"] });
+        if !old["partitionKey"].is_null() {
+            gone["partitionKey"] = old["partitionKey"].clone();
+        }
+        send(client, "Network.deleteCookies", gone).await.map_err(|e| e.to_string())?;
+    }
+    Ok(cookie["name"].as_str().unwrap_or_default().into())
 }
 
 /// 패널을 채우는 요청. 실패하거나 페이지가 바빠서 늦으면 빈 값으로 둔다.
@@ -522,7 +635,14 @@ async fn resolve(client: Option<Client>, shell: &Shell, item: ExportItem) -> Res
             let result = result.map_err(|e| format!("본문을 가져오지 못했습니다: {e}"))?;
             Ok(decode_body(&result, "body")?.bytes)
         }
-        ExportItem::Resource { resource, request } => {
+        ExportItem::Resource { resource, sheet, request } => {
+            // 원본 대신 지금 페이지에 적용된 내용을 보여 준다.
+            if let Some(id) = sheet
+                && let Ok(result) = call.clone()("CSS.getStyleSheetText", json!({ "styleSheetId": id })).await
+                && let Some(text) = result["text"].as_str()
+            {
+                return Ok(text.into());
+            }
             let params = json!({ "frameId": resource.frame, "url": resource.url });
             let mut content = ask(&client, "Page.getResourceContent", params).await;
             if content.is_null()

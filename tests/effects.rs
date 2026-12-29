@@ -705,3 +705,162 @@ async fn edits_storage_in_the_page() {
     s.keys("e한글<CR><C-s>");
     s.js_until("localStorage.k", "한글\nold").await;
 }
+
+#[tokio::test]
+async fn edits_cookies_in_the_page() {
+    // 쿠키는 포트를 가리지 않아서 다른 테스트와 섞이지 않게 따로 띄운다.
+    let chrome = Arc::new(TestChrome::start());
+    let html = "<script>document.cookie = 'k=old; max-age=1000; SameSite=Lax'</script>";
+    let (mut s, _) = Session::serve_in(chrome, html, vec![]).await;
+    let find = |app: &App, name: &str| {
+        app.storage.iter().position(|r| matches!(r, StorageRow::Item(i) if i.key == name))
+    };
+    s.keys("5");
+    s.until("cookie", |app| find(app, "k").is_some()).await;
+    s.keys(&"j".repeat(find(&s.app, "k").unwrap()));
+    s.keys("e");
+    s.until("editor", |app| app.mode == Mode::Edit).await;
+    let text = s.app.prompt.text().to_string();
+    assert!(text.starts_with("k=old\nPath=/\nMax-Age=") && text.ends_with("\nSameSite=Lax"), "{text}");
+    s.keys("<C-e><C-u>name=a=b c<C-s>");
+    s.until("renamed", |app| find(app, "name").is_some()).await;
+    s.js_until("document.cookie", "name=a=b c").await;
+
+    s.keys("5aextra=1; Max-Age=500<CR>");
+    s.until("added", |app| find(app, "extra").is_some()).await;
+    s.js_until("document.cookie.split('; ').sort().join()", "extra=1,name=a=b c").await;
+    s.keys("5azz=1; SameSite=None<CR>");
+    s.until("refused", |app| app.status_is_error || app.status.contains("zz")).await;
+    assert!(s.app.status_is_error, "{}", s.app.status);
+}
+
+#[tokio::test]
+async fn edits_selectors_and_adds_rules() {
+    let html = "<style>.no, p.a { color: red }\n.no { top: 0 }</style><p class=a>x</p><b>y</b>";
+    let mut s = Session::open(html).await;
+    let colors = "[...document.querySelectorAll('p, b')].map(e => getComputedStyle(e).color).join(' ')";
+    let (red, black, blue) = ("rgb(255, 0, 0)", "rgb(0, 0, 0)", "rgb(0, 0, 255)");
+    s.keys("/p.a<CR>");
+    s.until("hit", |app| app.search().is_some()).await;
+    s.keys("s");
+    go_to_style(&mut s, "p.a {").await;
+    s.keys("<CR>");
+    assert_eq!(s.app.prompt.text(), ".no, p.a");
+    s.keys("<C-u>p, b<CR>");
+    s.until("edited", |app| app.styles_all.iter().any(|l| l.text == "p {" && l.source.ends_with(":1"))).await;
+    s.js_until(colors, &format!("{red} {red}")).await;
+
+    s.keys("1s");
+    go_to_style(&mut s, "color: red").await;
+    s.keys("o");
+    assert_eq!(s.app.prompt.text(), "p.a");
+    for (typed, count) in [("", 1), ("<C-u>p:not(.b)", 2)] {
+        s.keys(typed);
+        s.keys("<CR>");
+        let added = |app: &App| app.styles_all.iter().filter(|l| l.source.starts_with("vdev")).count();
+        s.until("rule", |app| added(app) == count).await;
+        s.keys("o");
+    }
+    s.keys("<Esc>acolor: blue !important<CR>");
+    s.until("declaration", |app| app.styles_all.iter().any(|l| l.text.contains("blue"))).await;
+    s.js_until(colors, &format!("{blue} {red}")).await;
+    s.keys("1uuuu");
+    s.js_until(colors, &format!("{red} {black}")).await;
+}
+
+#[tokio::test]
+async fn follows_other_tabs() {
+    let mut s = Session::open("").await;
+    s.keys(":tabs<CR>");
+    s.until("tabs", |app| app.popup.is_some()).await;
+    let page = serve(vec![(
+        "/",
+        "text/html",
+        b"<title>first</title><script>setTimeout(() => document.title = 'second', 300)</script>".into(),
+    )])
+    .await;
+    let shows = |app: &App, id: &str, title: &str| match &app.popup {
+        Some(Popup::Tabs { targets, .. }) => targets.iter().any(|t| t.id == id && t.title.contains(title)),
+        _ => false,
+    };
+    let tab = s.chrome.tab(&format!("localhost:{page}")).await;
+    s.until("new title", |app| shows(app, &tab.id, "second")).await;
+    s.chrome.close_tab(tab.id.clone()).await;
+    s.until("closed", |app| app.popup.is_some() && !shows(app, &tab.id, "")).await;
+}
+
+impl Session {
+    /// 1초마다 오는 `Tick`까지 보내면서 기다린다.
+    async fn live(&mut self, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        let mut ticks = tokio::time::interval(Duration::from_millis(200));
+        while !done(&self.app) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out: {what}; status: {}; {:?}",
+                self.app.status,
+                self.labels()
+            );
+            let msg = tokio::select! {
+                msg = self.messages.recv() => msg.unwrap(),
+                _ = ticks.tick() => Msg::Tick,
+            };
+            self.update(msg);
+        }
+    }
+}
+
+#[tokio::test]
+async fn open_views_follow_the_page() {
+    let html = "<link rel=stylesheet href=/app.css><p id=n>0</p><script>let n = 0; localStorage.live = 0;
+        setInterval(() => { n++; document.querySelector('p').textContent = n; localStorage.live = n }, 100);
+        setTimeout(() => { const s = document.createElement('script'); s.src = '/late.js'; document.head.append(s) }, 1500);
+        </script>";
+    let routes = vec![
+        ("/app.css", "text/css", b"p { color: red }".to_vec()),
+        ("/late.js", "text/javascript", b"1".to_vec()),
+    ];
+    let (mut s, _) = Session::serve(html, routes).await;
+    s.keys("4");
+    s.live("late file", |app| app.sources.iter().any(|r| r.url.ends_with("/late.js"))).await;
+    s.keys("1/#n<CR>");
+    s.live("hit", |app| app.search().is_some()).await;
+    s.keys("s");
+    go_to_style(&mut s, "color: red").await;
+    s.keys("atop: 7px<CR>");
+    s.live("edited", |app| app.styles_all.iter().any(|l| l.text.contains("7px"))).await;
+    s.keys("4/app.css<CR><CR>");
+    s.live("edited file", |app| output(app).is_some_and(|o| o.contains("color: red; top: 7px;"))).await;
+
+    s.keys("q1");
+    s.keys("v");
+    s.live("node", |app| output(app).is_some_and(|o| o.contains("<p"))).await;
+    let first = output(&s.app).unwrap();
+    s.live("changed node", |app| output(app).is_some_and(|o| o != first)).await;
+
+    s.keys("q5");
+    let find =
+        |app: &App| app.storage.iter().position(|r| matches!(r, StorageRow::Item(i) if i.key == "live"));
+    s.live("storage", |app| find(app).is_some()).await;
+    s.keys(&"j".repeat(find(&s.app).unwrap()));
+    s.keys("<CR>");
+    let first = output(&s.app).unwrap();
+    s.live("changed value", |app| output(app).is_some_and(|o| o != first)).await;
+}
+
+#[tokio::test]
+async fn keeps_the_selection_after_a_reload() {
+    let html = "<main></main><script>setTimeout(() => {
+        document.querySelector('main').innerHTML = '<p>a</p><p class=late>b</p>' }, 700)</script>";
+    let mut s = Session::open(html).await;
+    s.js_until("document.querySelectorAll('p').length", "2").await;
+    s.keys("1/p.late<CR>");
+    s.until("hit", |app| app.search().is_some()).await;
+    s.keys("s");
+    go_to_style(&mut s, "element.style").await;
+    s.runner.run(Effect::Reload { hard: false });
+    s.until("reloading", |app| app.popup.is_none()).await;
+    s.live("restored", |app| matches!(app.popup, Some(Popup::Styles { .. }))).await;
+    let row = &s.app.dom.rows()[s.app.dom.row_of(s.app.dom.selected).unwrap()];
+    assert_eq!(row.label, "<p class=\"late\">b</p>");
+}

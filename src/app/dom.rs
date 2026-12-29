@@ -199,6 +199,21 @@ impl DomTree {
         self.nodes.get(&id)?.parent.filter(|p| *p != self.root)
     }
 
+    pub fn root(&self) -> Option<NodeId> {
+        self.nodes.contains_key(&self.root).then_some(self.root)
+    }
+
+    /// 새 규칙에 쓸 만한 `태그.클래스`나 `#id`.
+    pub fn simple_selector(&self, id: NodeId) -> Option<String> {
+        let node = self.nodes.get(&self.element_for(id)?)?;
+        let attribute = |name: &str| node.attributes.iter().find(|a| a.0 == name).map_or("", |a| &a.1);
+        if !attribute("id").is_empty() {
+            return Some(format!("#{}", css_escape(attribute("id"))));
+        }
+        let classes = attribute("class").split_whitespace().map(|c| format!(".{}", css_escape(c)));
+        Some(css_escape(&node.name) + &classes.collect::<String>())
+    }
+
     /// 부모와, 화면에 보이는 형제 중 몇 번째인지.
     pub fn place(&self, id: NodeId) -> Option<(NodeId, usize)> {
         let parent = self.nodes.get(&id)?.parent?;

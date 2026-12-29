@@ -34,6 +34,7 @@ impl fmt::Display for CdpError {
 
 type OnReply = Box<dyn FnOnce(Result<Value, CdpError>) + Send>;
 type OnEvent = Arc<dyn Fn(CdpEvent) + Send + Sync>;
+type OnTargets = Arc<dyn Fn() + Send + Sync>;
 type OnClose = Box<dyn FnOnce(String) + Send>;
 
 /// 열려 있는 연결의 상태. 콜백은 잠금을 푼 뒤에 부른다.
@@ -42,6 +43,8 @@ struct Open {
     /// 응답을 기다리는 요청과 그 요청을 보낸 세션.
     pending: HashMap<u64, (Option<String>, OnReply)>,
     sessions: HashMap<String, (OnEvent, OnClose)>,
+    /// 탭이 생기거나 바뀌거나 사라질 때 부른다.
+    on_targets: Option<OnTargets>,
 }
 
 /// 연결이 끝나면 `None`이 된다.
@@ -66,6 +69,14 @@ impl State {
                 message["params"]["sessionId"].as_str().and_then(|id| self.end_session(id))
             {
                 on_close("탭이 닫혔습니다".into());
+            }
+        } else if matches!(
+            message["method"].as_str(),
+            Some("Target.targetCreated" | "Target.targetInfoChanged" | "Target.targetDestroyed")
+        ) {
+            let on_targets = self.lock().as_ref().and_then(|open| open.on_targets.clone());
+            if let Some(on_targets) = on_targets {
+                on_targets();
             }
         } else if let (Some(method), Some(id)) = (message["method"].as_str(), message["sessionId"].as_str()) {
             let on_event = self.lock().as_ref().and_then(|open| Some(open.sessions.get(id)?.0.clone()));
@@ -155,6 +166,13 @@ impl Connection {
 
     pub fn is_closed(&self) -> bool {
         self.0.state.lock().is_none()
+    }
+
+    pub fn watch_targets(&self, on_targets: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(open) = self.0.state.lock().as_mut() {
+            open.on_targets = Some(on_targets);
+        }
+        self.call(None, "Target.setDiscoverTargets", json!({ "discover": true }), |_| {});
     }
 
     pub async fn send(&self, method: &str, params: Value) -> Result<Value, CdpError> {

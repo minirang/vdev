@@ -133,7 +133,7 @@ fn status(app: &App, width: usize) -> Line<'static> {
 fn hint(app: &App) -> &'static str {
     match (&app.popup, app.view) {
         (Some(Popup::Styles { .. }), _) => {
-            "Enter 고치기  a 추가  Space 끄기  dd 삭제  Ctrl-a/x 숫자±  u 되돌리기"
+            "Enter 고치기  a 추가  o 새 규칙  Space 끄기  dd 삭제  Ctrl-a/x 숫자±"
         }
         (Some(Popup::Request { .. } | Popup::Output { .. }), _) => "j/k 이동  / 검색  yy 복사  Esc 닫기",
         (Some(Popup::Tabs { .. }), _) => "",
@@ -142,7 +142,7 @@ fn hint(app: &App) -> &'static str {
         (None, View::Console) => "i JS 입력  Enter 전체 보기  f 필터  yy 복사  ? 도움말",
         (None, View::Network) => "Enter 상세  f 필터  yc curl 복사  r 새로고침  ? 도움말",
         (None, View::Sources) => "Enter 내용 보기  / 검색  yy 복사  ? 도움말",
-        (None, View::Application) => "Enter 값 보기  e 고치기  dd 삭제  ? 도움말",
+        (None, View::Application) => "Enter 값 보기  e 고치기  a 추가  dd 삭제  ? 도움말",
         (None, View::Performance) => "r 새로고침  ? 도움말",
     }
 }
@@ -165,7 +165,7 @@ fn prompt(app: &App, width: usize) -> (Line<'static>, u16) {
     let (name, sign) = match app.mode {
         Mode::Insert => (" INSERT ", " › "),
         Mode::Search => (" SEARCH ", " /"),
-        Mode::Edit => (" STYLE ", " "),
+        Mode::Edit => (app.edit_name(), " "),
         _ => (" COMMAND ", " :"),
     };
     let start = name.width() + sign.width();

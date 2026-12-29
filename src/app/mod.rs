@@ -3,6 +3,7 @@
 pub mod console;
 pub mod dom;
 pub mod edit;
+mod live;
 pub mod network;
 pub mod panels;
 pub mod popup;
@@ -25,6 +26,7 @@ use crate::text::{human_size, origin, pretty_json, readable_url};
 use console::{ConsoleEntry, Level, entry_from_event};
 use dom::{DomChange, DomTree, Fold, NodeId};
 use edit::{Edit, Place, Positions, Session};
+use live::{Live, Viewing};
 use network::{NetworkLog, RequestEntry};
 use panels::{Area, Metrics, Resource, StorageItem, StorageRow};
 use popup::{Body, BodyState, Pager, Popup, describe, missing_body, next_hit};
@@ -55,8 +57,9 @@ const HELP: &str = "\
   J K              Styles 패널 스크롤 (폭 100칸 이상에서 보임)
 
 스타일 화면 (s)
-  Enter            선언 고치기. 비우면 지움
+  Enter            선언이나 선택자 고치기. 선언을 비우면 지움
   a                커서가 있는 규칙에 선언 추가
+  o                새 규칙 추가
   Space            켜고 끄기
   dd               선언 지우기
   Ctrl-a  Ctrl-x   숫자 올리기, 내리기
@@ -77,7 +80,8 @@ const HELP: &str = "\
 
 5 Application
   Enter            값 보기
-  e                값 고치기 (쿠키 제외). Ctrl-s로 적용
+  e                값 고치기. 쿠키는 이름과 속성까지. Ctrl-s로 적용
+  a                항목 추가
   dd               항목 지우기
 
 6 Performance      1초마다 갱신
@@ -108,6 +112,8 @@ pub enum Msg {
     },
     Paste(String),
     Resize(u16, u16),
+    /// 탭이 생기거나 바뀌거나 사라졌다.
+    TabsChanged,
     /// 1초마다 온다. 보고 있는 패널을 새로 고친다.
     Tick,
     Cdp {
@@ -163,7 +169,19 @@ pub enum Outcome {
     /// `:!`로 실행한 명령의 출력.
     Piped(Result<String, String>),
     Tabs(Result<Vec<Target>, String>),
+    TabsRefreshed(Vec<Target>),
+    /// 열어 둔 내용을 다시 받은 결과.
+    Refreshed {
+        item: ExportItem,
+        result: Result<String, String>,
+    },
+    /// 새로고침한 문서에서 찾은, 선택했던 요소.
+    Restored(Option<NodeId>),
+    /// 고치려고 받아 온 쿠키와 편집기에 띄울 내용.
+    Cookie(Result<(Value, String), String>),
     Failed(String),
+    /// 알릴 내용만 있는 성공.
+    Done(String),
 }
 
 #[derive(Debug)]
@@ -185,6 +203,8 @@ pub enum ExportItem {
     /// `request`는 Chrome이 파일을 더 갖고 있지 않을 때 본문을 가져올 요청.
     Resource {
         resource: Resource,
+        /// 고친 내용까지 들어 있는 스타일시트.
+        sheet: Option<String>,
         request: Option<String>,
     },
     Curl(Box<RequestEntry>),
@@ -224,6 +244,14 @@ pub enum Effect {
         origin: String,
         item: StorageItem,
     },
+    LoadCookie(StorageItem),
+    /// `text`를 쿠키로 저장한다. `old`는 고치기 전의 쿠키, `original`은 편집기에 띄웠던 내용.
+    SetCookie {
+        page: String,
+        old: Value,
+        original: String,
+        text: String,
+    },
     LoadHtml(NodeId),
     Edit(Edit),
     LoadMetrics,
@@ -244,6 +272,12 @@ pub enum Effect {
         to: Destination,
     },
     ListTabs,
+    RefreshTabs,
+    Refresh(ExportItem),
+    Restore {
+        root: NodeId,
+        selector: String,
+    },
     Attach {
         target: Target,
         conn: u64,
@@ -304,6 +338,10 @@ pub struct App {
     redoable: usize,
     /// 위에 덮인 화면을 닫으면 돌아갈 화면.
     under: Option<Popup>,
+    live: Live,
+    /// 방금 넣은 규칙의 선택자. 목록이 오면 그리로 간다.
+    added_rule: Option<String>,
+    document_url: String,
     /// 스타일시트 id와 URL.
     sheets: HashMap<String, String>,
     sources_stale: bool,
@@ -364,6 +402,9 @@ impl App {
             undoable: 0,
             redoable: 0,
             under: None,
+            live: Live::default(),
+            added_rule: None,
+            document_url: String::new(),
             sheets: HashMap::new(),
             sources_stale: true,
             panel_pending: false,
@@ -396,6 +437,10 @@ impl App {
                 }
                 vec![]
             }
+            Msg::TabsChanged => {
+                self.live.tabs_changed();
+                vec![]
+            }
             Msg::Cdp { conn, event } if conn == self.conn => self.on_event(&event),
             Msg::Closed { conn, reason } if conn == self.conn => {
                 self.target = None;
@@ -406,6 +451,7 @@ impl App {
             Msg::Done { conn, outcome } if conn == self.conn => self.on_outcome(outcome),
             Msg::Cdp { .. } | Msg::Closed { .. } | Msg::Done { .. } => vec![],
         };
+        self.sync_live(tick, &mut effects);
         self.sync_highlight(&mut effects);
         self.sync_styles(&mut effects);
         self.refresh_panel(tick, &mut effects);
@@ -423,6 +469,8 @@ impl App {
         self.following = [true; 6];
         self.searches = Default::default();
         self.forget_edits();
+        self.live = Live::default();
+        self.document_url.clear();
         self.sources.clear();
         self.storage.clear();
         self.metrics = Metrics::default();
@@ -448,6 +496,7 @@ impl App {
         self.styled = None;
         self.positions = Positions::default();
         self.replaced = None;
+        self.added_rule = None;
         (self.undoable, self.redoable) = (0, 0);
         self.under = None;
         if matches!(self.popup, Some(Popup::Styles { .. })) {
@@ -616,7 +665,7 @@ impl App {
     fn refresh_panel(&mut self, tick: bool, effects: &mut Vec<Effect>) {
         let entered = self.refreshed != Some(self.view);
         let busy = self.panel_pending
-            || self.popup.is_some()
+            || self.popup.is_some() && !self.live.shows_storage()
             || self.keys.pending().is_some()
             || self.mode != Mode::Normal;
         let Some(target) = self.target.as_ref().filter(|_| !busy && (tick || entered)) else { return };
@@ -698,7 +747,7 @@ impl App {
             LineResult::Submit(text) => match std::mem::replace(&mut self.mode, Mode::Normal) {
                 Mode::Command => self.run_command(text.trim()),
                 Mode::Search => self.start_search(text),
-                Mode::Edit => self.submit_declaration(&text),
+                Mode::Edit => self.submit_line(&text),
                 mode => {
                     self.mode = mode;
                     self.evaluate(text)
@@ -886,7 +935,7 @@ impl App {
             Action::Escape => self.searches[self.view as usize] = None,
             Action::Edit => return self.edit_item(),
             Action::Whole if self.view == View::Elements => {
-                return self.export(Destination::Popup);
+                return self.view_item();
             }
             Action::Whole => return self.open(),
             Action::Undo | Action::Redo if self.view != View::Elements => {
@@ -894,7 +943,8 @@ impl App {
             }
             Action::Undo => return self.history(Edit::Undo),
             Action::Redo => return self.history(Edit::Redo),
-            Action::Add | Action::Toggle | Action::Increase | Action::Decrease => {
+            Action::Add if self.view == View::Application => return self.add_item(),
+            Action::Add | Action::Toggle | Action::Increase | Action::Decrease | Action::NewRule => {
                 self.error("Elements에서 s를 눌러 연 스타일 화면에서 쓸 수 있습니다");
             }
             Action::Left | Action::Right | Action::Interrupt => {}
@@ -1064,7 +1114,7 @@ impl App {
                     self.dom.collapse(node);
                     vec![]
                 }
-                Some((_, Fold::Leaf)) => self.export(Destination::Popup),
+                Some((_, Fold::Leaf)) => self.view_item(),
                 _ => self.unfold(),
             },
             View::Console => match self.current_item() {
@@ -1075,14 +1125,12 @@ impl App {
                 Ok(item) => vec![Effect::Export { item, to: Destination::Popup }],
                 Err(_) => vec![],
             },
-            View::Sources => match self.current_item() {
-                Ok(item) => vec![Effect::Export { item, to: Destination::Popup }],
-                Err(_) => vec![],
-            },
+            View::Sources => self.view_item(),
             View::Application => {
                 if let Some(StorageRow::Item(item)) = self.storage.get(self.cursor()) {
-                    let value = item.value.clone();
-                    self.show_output(pretty_json(&value).unwrap_or(value));
+                    let item = item.clone();
+                    self.show_output(pretty_json(&item.value).unwrap_or_else(|| item.value.clone()));
+                    self.live.show(Some(Viewing::Storage(item)));
                 }
                 vec![]
             }
@@ -1096,7 +1144,19 @@ impl App {
         }
     }
 
+    /// 선택한 항목의 전체 내용을 띄우고 바뀌는 대로 따라간다.
+    fn view_item(&mut self) -> Vec<Effect> {
+        let Ok(item) = self.current_item() else { return vec![] };
+        self.live.opening = match &item {
+            ExportItem::OuterHtml(node) => Some(Viewing::Node(*node)),
+            ExportItem::Resource { resource, .. } => Some(Viewing::Source(resource.clone())),
+            _ => None,
+        };
+        vec![Effect::Export { item, to: Destination::Popup }]
+    }
+
     fn show_output(&mut self, text: String) {
+        self.live.show(None);
         if matches!(self.popup, Some(Popup::Styles { .. })) {
             self.under = self.popup.take();
         }
@@ -1270,6 +1330,13 @@ impl App {
         }
     }
 
+    fn source_item(&self, resource: Resource) -> ExportItem {
+        let mut requests = self.network.entries().iter().rev();
+        let request = requests.find(|r| r.url == resource.url && missing_body(r).is_none());
+        let sheet = self.sheets.iter().find(|(_, url)| **url == resource.url).map(|(id, _)| id.clone());
+        ExportItem::Resource { resource, sheet, request: request.map(|r| r.id.clone()) }
+    }
+
     fn current_item(&self) -> Result<ExportItem, String> {
         let nothing = || "선택한 항목이 없습니다".to_string();
         match (&self.popup, self.view) {
@@ -1287,10 +1354,7 @@ impl App {
                 Ok(ExportItem::OuterHtml(row.node))
             }
             (None, View::Sources) => {
-                let resource = self.sources.get(self.cursor()).ok_or_else(nothing)?.clone();
-                let mut requests = self.network.entries().iter().rev();
-                let request = requests.find(|r| r.url == resource.url && missing_body(r).is_none());
-                Ok(ExportItem::Resource { resource, request: request.map(|r| r.id.clone()) })
+                Ok(self.source_item(self.sources.get(self.cursor()).ok_or_else(nothing)?.clone()))
             }
             (None, View::Application) => match self.storage.get(self.cursor()) {
                 Some(StorageRow::Item(item)) => Ok(ExportItem::Text(item.value.clone())),
@@ -1360,15 +1424,20 @@ impl App {
 
     fn on_event(&mut self, event: &CdpEvent) -> Vec<Effect> {
         let CdpEvent { method, params } = event;
+        if method != "DOM.setChildNodes" && method.starts_with("DOM.") {
+            self.live.page_changed();
+        }
         let main_frame = |id: &Value| self.target.as_ref().is_some_and(|t| *id == *t.id);
         match method.split_once('.').map_or("", |(domain, _)| domain) {
             "DOM" => match self.dom.apply(method, params) {
                 DomChange::Reload => {
+                    self.remember_selection();
                     self.dom = DomTree::default();
                     self.searches[View::Elements as usize] = None;
                     self.search_is_stale = true;
                     self.highlighted = None;
                     self.forget_edits();
+                    self.lose_edited_node();
                     return vec![Effect::LoadDocument];
                 }
                 DomChange::StaleAttributes(ids) => {
@@ -1381,6 +1450,7 @@ impl App {
                 DomChange::None | DomChange::Updated => {}
             },
             "Network" => {
+                self.sources_stale |= method == "Network.loadingFinished";
                 let follow = self.follows(View::Network);
                 let dropped = self.network.apply(method, params);
                 self.after_push(View::Network, follow, dropped);
@@ -1396,14 +1466,19 @@ impl App {
                     if let (Some(id), Some(url)) =
                         (header["styleSheetId"].as_str(), header["sourceURL"].as_str())
                     {
+                        let url = if header["origin"] == "inspector" { "vdev에서 추가" } else { url };
                         self.sheets.insert(id.into(), url.into());
+                        self.sources_stale |= url.contains("://");
                     }
                 }
                 "CSS.styleSheetRemoved" => {
                     self.sheets.remove(params["styleSheetId"].as_str().unwrap_or_default());
                     self.styled = None;
                 }
-                "CSS.styleSheetChanged" | "CSS.mediaQueryResultChanged" => self.styled = None,
+                "CSS.styleSheetChanged" | "CSS.mediaQueryResultChanged" => {
+                    self.styled = None;
+                    self.live.content_changed();
+                }
                 _ => {}
             },
             _ if method == "Page.javascriptDialogOpening" => {
@@ -1412,8 +1487,10 @@ impl App {
             }
             _ if method == "Page.javascriptDialogClosed" => self.notice(""),
             "Page" => {
-                self.sources_stale |=
-                    matches!(method.as_str(), "Page.loadEventFired" | "Page.frameNavigated");
+                if matches!(method.as_str(), "Page.loadEventFired" | "Page.frameNavigated") {
+                    self.sources_stale = true;
+                    self.live.content_changed();
+                }
                 let url = match method.as_str() {
                     "Page.frameNavigated" if params["frame"]["parentId"].is_null() => &params["frame"]["url"],
                     "Page.navigatedWithinDocument" if main_frame(&params["frameId"]) => &params["url"],
@@ -1448,7 +1525,9 @@ impl App {
             Outcome::AttachFailed(error) => self.error(format!("{error}. :tabs로 다시 고르세요")),
             Outcome::Document(Ok(document)) => {
                 self.dom = DomTree::from_document(&document["root"]);
+                self.document_url = document["root"]["documentURL"].as_str().unwrap_or_default().into();
                 self.highlighted = None;
+                return self.restore().into_iter().collect();
             }
             Outcome::Attributes(list) => {
                 for (id, attributes) in list {
@@ -1509,6 +1588,7 @@ impl App {
                     self.cursors[v] = at;
                 }
                 self.storage = rows;
+                self.follow_storage_value();
             }
             Outcome::Metrics { metrics, vitals } => {
                 self.panel_pending = false;
@@ -1539,8 +1619,19 @@ impl App {
             Outcome::Exported(Ok(Exported::Output(text))) if self.view == View::Sources => {
                 let width = self.size.0.into();
                 self.popup = Some(Popup::Output { pager: Pager::new(text, width).numbered(width) });
+                let viewing = self.live.opening.take();
+                self.live.show(viewing);
             }
-            Outcome::Exported(Ok(Exported::Output(text))) => self.show_output(text),
+            Outcome::Exported(Ok(Exported::Output(text))) => {
+                let viewing = self.live.opening.take();
+                self.show_output(text);
+                self.live.show(viewing);
+            }
+            Outcome::Done(text) => self.notice(text),
+            Outcome::Refreshed { item, result } => self.on_refreshed(item, result),
+            Outcome::Restored(node) => self.on_restored(node),
+            Outcome::TabsRefreshed(targets) => self.on_tabs_refreshed(targets),
+            Outcome::Cookie(Ok((old, text))) => self.open_cookie(old, text),
             Outcome::Html { node, result: Ok(html) } => self.open_html(node, html),
             Outcome::Edited { edit, result } => return self.on_edited(edit, result),
             Outcome::Piped(result) => {
@@ -1558,11 +1649,13 @@ impl App {
                 let current = self.target.as_ref().map(|t| &t.id);
                 let cursor = targets.iter().position(|t| Some(&t.id) == current).unwrap_or(0);
                 self.popup = Some(Popup::Tabs { targets, cursor, search: None });
+                self.live.tabs_listed();
                 self.notice("");
             }
             Outcome::Document(Err(error))
             | Outcome::Hits { result: Err(error), .. }
             | Outcome::Html { result: Err(error), .. }
+            | Outcome::Cookie(Err(error))
             | Outcome::Exported(Err(error))
             | Outcome::Tabs(Err(error))
             | Outcome::Failed(error) => self.error(error),

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
@@ -68,6 +68,7 @@ impl Endpoint {
 struct Shared {
     endpoint: Endpoint,
     connection: Mutex<Connection>,
+    watcher: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// 연결 하나로 모든 탭을 다룬다. 평소 쓰는 Chrome은 연결할 때마다 사용자에게 허용을 묻기 때문이다.
@@ -77,7 +78,7 @@ pub struct Browser(Arc<Shared>);
 impl Browser {
     pub async fn connect(endpoint: Endpoint) -> anyhow::Result<Browser> {
         let connection = Mutex::new(endpoint.connect().await?);
-        Ok(Browser(Arc::new(Shared { endpoint, connection })))
+        Ok(Browser(Arc::new(Shared { endpoint, connection, watcher: OnceLock::new() })))
     }
 
     /// 끊어졌으면 다시 연결한다.
@@ -85,6 +86,9 @@ impl Browser {
         let mut connection = self.0.connection.lock().await;
         if connection.is_closed() {
             *connection = self.0.endpoint.connect().await?;
+            if let Some(watcher) = self.0.watcher.get() {
+                connection.watch_targets(watcher.clone());
+            }
         }
         Ok(connection.clone())
     }
@@ -93,6 +97,14 @@ impl Browser {
         let connection = self.connection().await?;
         let reply = timeout(REPLY, connection.send(method, params)).await;
         reply.context("브라우저가 응답하지 않습니다")?.map_err(|e| anyhow!("{e}"))
+    }
+
+    /// 탭이 생기거나 바뀌거나 사라질 때마다 `on_change`를 부른다. 다시 연결해도 이어진다.
+    pub async fn watch_tabs(&self, on_change: impl Fn() + Send + Sync + 'static) {
+        let connection = self.0.connection.lock().await;
+        if let Ok(()) = self.0.watcher.set(Arc::new(on_change)) {
+            connection.watch_targets(self.0.watcher.get().unwrap().clone());
+        }
     }
 
     pub async fn tabs(&self) -> anyhow::Result<Vec<Target>> {

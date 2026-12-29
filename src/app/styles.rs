@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StyleKind {
@@ -25,6 +25,8 @@ pub struct StyleLine {
     pub block: Option<Arc<Block>>,
     /// 선언이 `block.text`에서 차지하는 자리.
     pub span: Option<Range<usize>>,
+    /// 고칠 수 있는 선택자의 위치와 전체 내용.
+    pub selector: Option<(Value, String)>,
 }
 
 /// 스타일시트에 적힌 `{}` 안의 내용과 그 위치.
@@ -135,13 +137,14 @@ pub fn nudge(declaration: &str, up: bool) -> Option<String> {
 }
 
 fn line(kind: StyleKind, text: impl Into<String>) -> StyleLine {
-    StyleLine { kind, text: text.into(), source: String::new(), block: None, span: None }
+    StyleLine { kind, text: text.into(), source: String::new(), block: None, span: None, selector: None }
 }
 
 struct Rule {
     selector: String,
     source: String,
     block: Option<Arc<Block>>,
+    whole: Option<(Value, String)>,
     properties: Vec<Property>,
 }
 
@@ -199,6 +202,7 @@ pub fn style_lines(
         out.push(StyleLine {
             source: rule.source.clone(),
             block: rule.block.clone(),
+            selector: rule.whole.clone(),
             ..line(StyleKind::Selector, format!("{} {{", rule.selector))
         });
         let variables = rule.properties.iter().filter(|p| p.name.starts_with("--")).count();
@@ -247,24 +251,24 @@ fn box_lines(model: &Value) -> Vec<StyleLine> {
 /// 인라인 스타일, 규칙(우선순위가 높은 것부터), HTML 속성 순서.
 fn element_rules(matched: &Value, inline: &str, sheets: &HashMap<String, String>) -> Vec<Rule> {
     let mut rules = Vec::new();
-    let mut add = |selector: &str, source: String, style: &Value| {
+    let mut add = |selector: &str, source: String, style: &Value, whole: Option<(Value, String)>| {
         let block = Block::new(style);
         let properties = properties(style, block.as_deref());
         // 빈 규칙도 선언을 넣을 수 있게 남긴다.
         if !properties.is_empty() || block.is_some() {
-            rules.push(Rule { selector: selector.into(), source, block, properties });
+            rules.push(Rule { selector: selector.into(), source, block, whole, properties });
         }
     };
-    add(inline, String::new(), &matched["inlineStyle"]);
+    add(inline, String::new(), &matched["inlineStyle"], None);
     let all = array(&matched["matchedCSSRules"]);
     let is_browser = |r: &&Value| r["rule"]["origin"] == "user-agent";
     for entry in all.iter().rev().filter(|r| !is_browser(r)) {
         let rule = &entry["rule"];
-        add(selector(entry).as_str(), source(&rule["style"], sheets), &rule["style"]);
+        add(selector(entry).as_str(), source(&rule["style"], sheets), &rule["style"], whole_selector(rule));
     }
-    add("HTML 속성", String::new(), &matched["attributesStyle"]);
+    add("HTML 속성", String::new(), &matched["attributesStyle"], None);
     for entry in all.iter().rev().filter(is_browser) {
-        add(selector(entry).as_str(), "브라우저 기본값".into(), &entry["rule"]["style"]);
+        add(selector(entry).as_str(), "브라우저 기본값".into(), &entry["rule"]["style"], None);
     }
     rules
 }
@@ -274,6 +278,16 @@ fn selector(entry: &Value) -> String {
     let matching = array(&entry["matchingSelectors"]).iter().filter_map(Value::as_u64);
     let names: Vec<_> = matching.filter_map(|n| list["selectors"][n as usize]["text"].as_str()).collect();
     if names.is_empty() { list["text"].as_str().unwrap_or("?").into() } else { names.join(", ") }
+}
+
+/// 화면에는 맞는 선택자만 보이지만 고칠 때는 `.a, .b` 전체를 다룬다.
+fn whole_selector(rule: &Value) -> Option<(Value, String)> {
+    let list = &rule["selectorList"];
+    let all = array(&list["selectors"]);
+    let (first, last) = (&all.first()?["range"], &all.last()?["range"]);
+    let range = json!({ "startLine": first["startLine"].as_u64()?, "startColumn": first["startColumn"].as_u64()?,
+        "endLine": last["endLine"].as_u64()?, "endColumn": last["endColumn"].as_u64()? });
+    Some((range, list["text"].as_str()?.into()))
 }
 
 fn source(style: &Value, sheets: &HashMap<String, String>) -> String {
@@ -345,7 +359,6 @@ fn array(v: &Value) -> &[Value] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn style(declarations: &[(&str, &str)]) -> Value {
         let list: Vec<_> = declarations

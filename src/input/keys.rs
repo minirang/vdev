@@ -68,6 +68,7 @@ pub enum Action {
     Redo,
     Increase,
     Decrease,
+    NewRule,
 }
 
 impl Action {
@@ -160,6 +161,7 @@ impl Keys {
             (None, 'e') => Some(Action::Edit),
             (None, 'v') => Some(Action::Whole),
             (None, 'a') => Some(Action::Add),
+            (None, 'o') => Some(Action::NewRule),
             (None, ' ') => Some(Action::Toggle),
             (None, 'u') => Some(Action::Undo),
             _ => None,
