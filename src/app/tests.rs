@@ -600,6 +600,40 @@ fn switches_tabs() {
 }
 
 #[test]
+fn searches_the_tab_list() {
+    let mut app = app();
+    let tab =
+        |id: &str, title: &str, url: &str| Target { id: id.into(), title: title.into(), url: url.into() };
+    let tabs =
+        vec![tab("a", "Mail", "http://m/"), tab("b", "문서", "http://Docs/"), tab("c", "docs", "http://c/")];
+    done(&mut app, Outcome::Tabs(Ok(tabs)));
+    let cursor = |app: &App| match &app.popup {
+        Some(Popup::Tabs { cursor, .. }) => *cursor,
+        _ => panic!("expected the tab list"),
+    };
+    keys(&mut app, "/docs<CR>");
+    assert_eq!((cursor(&app), app.search().unwrap().total), (1, 2));
+    keys(&mut app, "n");
+    assert_eq!((cursor(&app), app.search().unwrap().current), (2, 2));
+    keys(&mut app, "n");
+    assert_eq!(cursor(&app), 1);
+    keys(&mut app, "/none<CR>");
+    assert!(cursor(&app) == 1 && app.status_is_error);
+    assert!(matches!(&keys(&mut app, "<CR>")[..], [Effect::Attach { target, .. }] if target.id == "b"));
+}
+
+#[test]
+fn explains_a_page_stopped_by_a_dialog() {
+    let mut app = app();
+    event(&mut app, "Page.javascriptDialogOpening", json!({ "type": "alert", "message": "안녕" }));
+    assert!(
+        app.status_is_error && app.status.contains("브라우저에서 닫으세요") && app.status.contains("안녕")
+    );
+    event(&mut app, "Page.javascriptDialogClosed", json!({ "result": true }));
+    assert_eq!(app.status, "");
+}
+
+#[test]
 fn switching_tabs_cancels_evaluation() {
     let mut app = app();
     keys(&mut app, "2i1<CR>");

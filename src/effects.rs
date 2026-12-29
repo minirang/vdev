@@ -341,10 +341,16 @@ async fn connect(browser: &Browser, target: &Target, reporter: &Reporter) -> any
         let _ = closed.send(Msg::Closed { conn, reason });
     };
     let client = browser.attach(&target.id, on_event, on_close).await?;
+    // 재시작한 뒤 아직 불러오지 않은 탭은 답하지 않는다. 새로고침하면 바쁜 탭의 내용이 사라지므로 띄우기만 한다.
+    if timeout(Duration::from_secs(1), client.send("DOM.enable", json!({}))).await.is_err() {
+        browser.show(&target.id).await;
+    }
     for domain in ["DOM", "Overlay", "Runtime", "Log", "Network", "Page", "CSS", "Performance"] {
         let method = format!("{domain}.enable");
         let result = timeout(Duration::from_secs(10), client.send(&method, json!({}))).await;
-        result.map_err(|_| anyhow::anyhow!("탭이 응답하지 않습니다"))?.map_err(|e| anyhow::anyhow!("{e}"))?;
+        result
+            .map_err(|_| anyhow::anyhow!("탭이 응답하지 않습니다. 브라우저에서 이 탭을 확인하세요"))?
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     Ok(client)
 }

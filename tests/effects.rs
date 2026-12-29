@@ -59,7 +59,7 @@ impl Session {
         session.attach(target).await;
         // 연결한 뒤에 열어야 첫 요청부터 기록된다.
         session.js(&format!("location.href = 'http://127.0.0.1:{port}/'; 0")).await.unwrap();
-        while session.js("document.readyState + location.port").await != Ok(format!("complete{port}")) {}
+        session.js_until("document.readyState + location.port", &format!("complete{port}")).await;
         session.until("document", |app| !app.dom.rows().is_empty()).await;
         session.keys("1");
         (session, port)
@@ -115,6 +115,18 @@ impl Session {
         let entry =
             self.app.console.iter().rev().find(|e| matches!(e.level, Level::Output | Level::Error)).unwrap();
         if entry.level == Level::Output { Ok(entry.text.clone()) } else { Err(entry.text.clone()) }
+    }
+
+    async fn js_until(&mut self, source: &str, expected: &str) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let result = self.js(source).await;
+            if result.as_deref() == Ok(expected) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out: {source}; last: {result:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn copied(&mut self) -> String {
@@ -437,6 +449,51 @@ fn system_clipboard_keeps_text() {
 }
 
 #[tokio::test]
+async fn waits_for_a_page_stopped_by_a_dialog() {
+    let mut s = Session::open("<title>dialog</title>").await;
+    let browser = s.chrome.browser().await;
+    let target = browser.new_tab("about:blank").await.unwrap();
+    let (opened_tx, mut opened) = unbounded_channel();
+    let on_event = move |e: vdev::cdp::client::CdpEvent| {
+        let _ = opened_tx.send(e.method);
+    };
+    let other = browser.attach(&target.id, on_event, |_| {}).await.unwrap();
+    other.send("Page.enable", serde_json::json!({})).await.unwrap();
+    other.call("Runtime.evaluate", serde_json::json!({ "expression": "alert('hi')" }), |_| {});
+    let dialog = async { while opened.recv().await.unwrap() != "Page.javascriptDialogOpening" {} };
+    tokio::time::timeout(WAIT, dialog).await.unwrap();
+
+    let close = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        other.send("Page.handleJavaScriptDialog", serde_json::json!({ "accept": true })).await.unwrap();
+        other
+    });
+    s.attach(target).await;
+    assert_eq!(s.js("1+1").await.unwrap(), "2");
+    drop(close.await.unwrap());
+}
+
+/// Chrome을 다시 켜면 뒤에 있는 탭은 고를 때까지 불러오지 않는다. 창이 없으면 탭을 복원하지 않는다.
+#[tokio::test]
+#[ignore = "opens a browser window"]
+async fn wakes_tabs_that_were_not_loaded() {
+    let paths = ["/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9", "/10", "/11"];
+    let port = serve(paths.map(|path| (path, "text/html", b"<h1>awake</h1>".to_vec())).to_vec()).await;
+    let urls: Vec<String> = paths.iter().map(|path| format!("http://127.0.0.1:{port}{path}")).collect();
+    let chrome =
+        TestChrome::start_in(tempfile::tempdir().unwrap(), &urls.iter().map(|u| &**u).collect::<Vec<_>>());
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let chrome = Arc::new(TestChrome::start_in(chrome.quit().await, &["--restore-last-session"]));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    let (mut s, _) = Session::serve_in(chrome.clone(), "", vec![]).await;
+    let tabs = chrome.browser().await.tabs().await.unwrap();
+    let last = tabs.into_iter().find(|t| t.url == urls[11]).unwrap();
+    s.attach(last).await;
+    s.js_until("document.querySelector('h1')?.textContent", "awake").await;
+}
+
+#[tokio::test]
 async fn shows_styles_that_change() {
     let css = b".b { color: green; margin: 1px 2px }".to_vec();
     let html = "<link rel=stylesheet href=/app.css><div class=b style='color:red'>x</div>";
@@ -511,7 +568,7 @@ async fn reloads_and_navigates() {
     let (mut s, port) = Session::serve("<p>one</p>", vec![("/two", "text/html", b"<p>two</p>".into())]).await;
     s.js("window.mark = 1").await.unwrap();
     s.keys("r");
-    while s.js("typeof window.mark").await != Ok("undefined".into()) {}
+    s.js_until("typeof window.mark", "undefined").await;
     s.keys(&format!(":goto 127.0.0.1:{port}/two<CR>1"));
     s.until("second page", |app| app.dom.rows().iter().any(|r| r.label == "<p>two</p>")).await;
     s.keys(":goto 127.0.0.1:1<CR>");

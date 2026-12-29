@@ -31,14 +31,17 @@ impl TestChrome {
     }
 
     pub fn start() -> TestChrome {
-        let profile = tempfile::tempdir().unwrap();
+        TestChrome::start_in(tempfile::tempdir().unwrap(), &["--headless=new", "about:blank"])
+    }
+
+    pub fn start_in(profile: TempDir, args: &[&str]) -> TestChrome {
         let child = Command::new(find_browser().expect("Chrome is required for these tests"))
-            .args(["--headless=new", "--remote-debugging-port=0", "--no-first-run"])
+            .args(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check"])
             // 뒤에 있는 탭도 제 속도로 돌게 한다. 테스트의 탭은 대부분 뒤에 있다.
             .args(["--disable-background-timer-throttling", "--disable-renderer-backgrounding"])
             .arg("--disable-backgrounding-occluded-windows")
             .arg(format!("--user-data-dir={}", profile.path().display()))
-            .arg("about:blank")
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -54,6 +57,17 @@ impl TestChrome {
             chrome.port = text.lines().next().and_then(|l| l.parse().ok()).unwrap_or(0);
         }
         chrome
+    }
+
+    /// 창을 닫듯이 끝내서 열린 탭을 기억하게 하고, 프로필을 돌려준다.
+    pub async fn quit(mut self) -> TempDir {
+        let browser = self.browser().await;
+        let id = browser.tabs().await.unwrap().remove(0).id;
+        let client = browser.attach(&id, |_| {}, |_| {}).await.unwrap();
+        let _ = client.send("Browser.close", serde_json::json!({})).await;
+        self.child.wait().unwrap();
+        let _ = std::fs::remove_file(self.profile().join("DevToolsActivePort"));
+        self.profile.take().unwrap()
     }
 
     pub async fn tab(&self, url: &str) -> Target {
@@ -81,7 +95,8 @@ impl Drop for TestChrome {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let path = self.profile.take().unwrap().keep();
+        let Some(profile) = self.profile.take() else { return };
+        let path = profile.keep();
         // 렌더러가 파일을 놓을 때까지 잠시 걸린다.
         for _ in 0..40 {
             if std::fs::remove_dir_all(&path).is_ok() || !path.exists() {

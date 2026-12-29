@@ -124,6 +124,11 @@ impl Browser {
         attached.context("탭이 응답하지 않습니다")?.map_err(|e| anyhow!("탭에 연결하지 못했습니다: {e}"))
     }
 
+    /// 브라우저에서 그 탭을 앞으로 가져온다. 아직 불러오지 않은 탭은 이때 불러온다.
+    pub async fn show(&self, target: &str) {
+        let _ = self.send("Target.activateTarget", json!({ "targetId": target })).await;
+    }
+
     /// 방금 띄운 브라우저는 첫 탭이 조금 늦게 생긴다.
     async fn wait_for_tab(self) -> anyhow::Result<Browser> {
         let begin = Instant::now();
@@ -161,7 +166,7 @@ pub async fn connect_usual(browsers: &[Installed], notify: &impl Fn(&str)) -> an
         None => {
             let name = browsers.first().context("Chrome, Edge, Chromium을 찾을 수 없습니다")?.name;
             notify(&format!(
-                "{name}의 원격 디버깅이 꺼져 있습니다. 한 번만 켜 두면 됩니다.\n\
+                "{name}의 원격 디버깅이 꺼져 있습니다. 한 번만 켜 두면 됩니다. (Chrome 144 이상)\n\
                  \n  1. {name} 주소창에 chrome://inspect/#remote-debugging 을 입력합니다.\
                  \n  2. \"Allow remote debugging for this browser instance\"를 켭니다.\n\
                  \n켜면 자동으로 이어집니다. 그만두려면 Ctrl-C를 누르세요.\
@@ -321,6 +326,10 @@ pub fn find_browser() -> Option<PathBuf> {
 }
 
 pub fn normalize_url(url: &str) -> String {
+    let local = url.strip_prefix(':').unwrap_or(url);
+    if local.split('/').next().is_some_and(|port| port.parse::<u16>().is_ok()) {
+        return format!("http://localhost:{local}");
+    }
     let has_scheme = url.contains("://") || ["about:", "data:"].iter().any(|s| url.starts_with(s));
     if has_scheme { url.into() } else { format!("http://{url}") }
 }
@@ -388,6 +397,9 @@ mod tests {
             ("example.com/a?b", "http://example.com/a?b"),
             ("https://example.com", "https://example.com"),
             ("about:blank", "about:blank"),
+            ("3000", "http://localhost:3000"),
+            (":3000/a", "http://localhost:3000/a"),
+            ("99999", "http://99999"),
             ("data:text/html,hi", "data:text/html,hi"),
             ("--evil-flag", "http://--evil-flag"),
         ] {

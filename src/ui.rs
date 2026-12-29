@@ -76,7 +76,10 @@ fn header(app: &App, width: usize) -> Line<'static> {
         spans.extend([Span::styled(name, style), Span::raw("  ")]);
     }
     let (right, style) = match (&app.popup, &app.target) {
-        (Some(Popup::Tabs { .. }), _) => ("Enter로 연결 · Esc로 닫기".into(), Style::new().yellow()),
+        (Some(Popup::Tabs { targets, cursor, .. }), _) => {
+            let place = format!("{}/{}", cursor + 1, targets.len());
+            (format!("{place}  / 검색  Enter 연결  Esc 닫기"), Style::new().yellow())
+        }
         (Some(Popup::Request { pager, .. } | Popup::Output { pager }), _) => {
             let shown = (pager.scroll + app.page()).min(pager.lines.len());
             (format!("Esc로 닫기  {shown}/{}줄", pager.lines.len()), Style::new().yellow())
@@ -140,7 +143,7 @@ fn prompt(app: &App, width: usize) -> (Line<'static>, u16) {
 
 fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     match &app.popup {
-        Some(Popup::Tabs { targets, cursor }) => {
+        Some(Popup::Tabs { targets, cursor, .. }) => {
             let top = (cursor + 1).saturating_sub(height);
             let row = |(n, target): (usize, &crate::cdp::browser::Target)| {
                 let text = format!("{}  {}", target.title, target.url);
@@ -752,7 +755,10 @@ mod tests {
         done(&mut app, Outcome::Tabs(Ok(vec![target(), target()])));
         keys(&mut app, "j");
         let lines = screen(&app);
-        assert!(lines[0].contains("Enter") && lines[1].starts_with("  제목"), "{lines:?}");
+        assert!(
+            lines[0].contains("2/2") && lines[0].contains("Enter") && lines[1].starts_with("  제목"),
+            "{lines:?}"
+        );
         assert!(lines[2].starts_with("> 제목") && lines[2].contains("http://localhost:3000/"));
         keys(&mut app, "q:!x\n");
         done(&mut app, Outcome::Piped(Ok("a\nb".into())));

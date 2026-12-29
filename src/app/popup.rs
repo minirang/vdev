@@ -10,7 +10,7 @@ const MAX_TEXT: usize = 1 << 20;
 const MAX_JSON: usize = 2 << 20;
 
 pub enum Popup {
-    Tabs { targets: Vec<Target>, cursor: usize },
+    Tabs { targets: Vec<Target>, cursor: usize, search: Option<SearchState> },
     Request { serial: u64, body: BodyState, pager: Pager },
     Output { pager: Pager },
 }

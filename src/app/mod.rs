@@ -71,7 +71,7 @@ const HELP: &str = "\
   :goto 주소       페이지 이동
   :w 파일          선택한 항목 저장. :w!는 덮어쓰기
   :!명령           선택한 항목을 로컬 명령의 표준 입력으로 넘김
-  :tabs            다른 탭에 연결
+  :tabs            다른 탭에 연결. 목록에서 /로 검색
   :clear           현재 로그 지우기
   :q               종료";
 
@@ -482,10 +482,11 @@ impl App {
     }
 
     pub fn search(&self) -> Option<&SearchState> {
-        if let Some(Popup::Request { pager, .. } | Popup::Output { pager }) = &self.popup {
-            return pager.search.as_ref();
+        match &self.popup {
+            Some(Popup::Request { pager, .. } | Popup::Output { pager }) => pager.search.as_ref(),
+            Some(Popup::Tabs { search, .. }) => search.as_ref(),
+            None => self.searches[self.view as usize].as_ref(),
         }
-        self.searches[self.view as usize].as_ref()
     }
 
     pub fn pending_key(&self) -> Option<char> {
@@ -896,7 +897,7 @@ impl App {
                 self.enter_prompt(Mode::Command);
                 return vec![];
             }
-            Action::Search if !matches!(self.popup, Some(Popup::Tabs { .. })) => {
+            Action::Search => {
                 self.enter_prompt(Mode::Search);
                 return vec![];
             }
@@ -908,7 +909,7 @@ impl App {
             Action::YankCurl if matches!(self.popup, Some(Popup::Request { .. })) => return self.yank_curl(),
             Action::Open => {
                 return match self.popup.take() {
-                    Some(Popup::Tabs { mut targets, cursor }) => self.attach(targets.swap_remove(cursor)),
+                    Some(Popup::Tabs { mut targets, cursor, .. }) => self.attach(targets.swap_remove(cursor)),
                     popup => {
                         self.popup = popup;
                         vec![]
@@ -918,7 +919,7 @@ impl App {
             _ => return vec![],
         };
         match &mut self.popup {
-            Some(Popup::Tabs { targets, cursor }) => {
+            Some(Popup::Tabs { targets, cursor, .. }) => {
                 *cursor = cursor.saturating_add_signed(delta).min(targets.len() - 1);
             }
             Some(Popup::Request { pager, .. } | Popup::Output { pager }) => pager.scroll_by(delta, page),
@@ -1097,9 +1098,23 @@ impl App {
 
     fn jump_in_popup(&mut self, query: &str, forward: bool) {
         let page = self.page();
-        if let Some(Popup::Request { pager, .. } | Popup::Output { pager }) = &mut self.popup
-            && !pager.find(query, forward, page)
-        {
+        let found = match &mut self.popup {
+            Some(Popup::Request { pager, .. } | Popup::Output { pager }) => pager.find(query, forward, page),
+            Some(Popup::Tabs { targets, cursor, search }) => {
+                let wanted = query.to_lowercase();
+                let matches = |t: &Target| {
+                    format!("{} {} {}", t.title, t.url, readable_url(&t.url)).to_lowercase().contains(&wanted)
+                };
+                let hits: Vec<usize> = (0..targets.len()).filter(|n| matches(&targets[*n])).collect();
+                let next = next_hit(&hits, Some(*cursor), forward);
+                *cursor = next.map_or(*cursor, |n| hits[n]);
+                *search =
+                    next.map(|n| SearchState { query: query.into(), total: hits.len(), current: n + 1 });
+                next.is_some()
+            }
+            None => true,
+        };
+        if !found {
             self.error(format!("찾을 수 없습니다: {query}"));
         }
     }
@@ -1282,6 +1297,11 @@ impl App {
                 "CSS.styleSheetChanged" | "CSS.mediaQueryResultChanged" => self.styled = None,
                 _ => {}
             },
+            _ if method == "Page.javascriptDialogOpening" => {
+                let message = params["message"].as_str().unwrap_or_default();
+                self.error(format!("페이지가 창을 띄우고 멈췄습니다. 브라우저에서 닫으세요: {message}"));
+            }
+            _ if method == "Page.javascriptDialogClosed" => self.notice(""),
             "Page" => {
                 self.sources_stale |=
                     matches!(method.as_str(), "Page.loadEventFired" | "Page.frameNavigated");
@@ -1431,7 +1451,7 @@ impl App {
             Outcome::Tabs(Ok(targets)) => {
                 let current = self.target.as_ref().map(|t| &t.id);
                 let cursor = targets.iter().position(|t| Some(&t.id) == current).unwrap_or(0);
-                self.popup = Some(Popup::Tabs { targets, cursor });
+                self.popup = Some(Popup::Tabs { targets, cursor, search: None });
                 self.notice("");
             }
             Outcome::Document(Err(error))
