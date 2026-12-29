@@ -1,4 +1,7 @@
+use std::ops::Range;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, PartialEq)]
 pub enum LineResult {
@@ -11,6 +14,8 @@ pub enum LineResult {
 pub struct LineEdit {
     text: String,
     cursor: usize,
+    /// 줄 처음과 끝으로 가는 키가 전체가 아니라 커서가 있는 줄에서 움직인다.
+    pub multiline: bool,
 }
 
 impl LineEdit {
@@ -58,9 +63,9 @@ impl LineEdit {
                         .map_or(0, |n| n + word[n..].chars().next().map_or(0, char::len_utf8)),
                 );
             }
-            KeyCode::Char('u') if ctrl => self.delete_back_to(0),
-            KeyCode::Char('a') if ctrl => self.cursor = 0,
-            KeyCode::Char('e') if ctrl => self.cursor = self.text.len(),
+            KeyCode::Char('u') if ctrl => self.delete_back_to(self.line_start()),
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(),
+            KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
             KeyCode::Char(_) if ctrl => {}
             KeyCode::Char(c) => self.insert(c.encode_utf8(&mut [0; 4])),
             KeyCode::Backspace => self.delete_back_to(self.previous()),
@@ -73,11 +78,69 @@ impl LineEdit {
             KeyCode::Right => {
                 self.cursor += self.text[self.cursor..].chars().next().map_or(0, char::len_utf8);
             }
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
             _ => {}
         }
         LineResult::Editing
+    }
+
+    pub fn move_to_start(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn line_start(&self) -> usize {
+        self.before().rfind('\n').filter(|_| self.multiline).map_or(0, |n| n + 1)
+    }
+
+    fn line_end(&self) -> usize {
+        let end = self.text[self.cursor..].find('\n').filter(|_| self.multiline);
+        end.map_or(self.text.len(), |n| self.cursor + n)
+    }
+
+    /// 화면 폭에 맞춰 나눈 줄.
+    pub fn rows(&self, width: usize) -> Vec<Range<usize>> {
+        let mut rows = Vec::new();
+        let (mut start, mut used) = (0, 0);
+        for (n, c) in self.text.char_indices() {
+            if c == '\n' {
+                rows.push(start..n);
+                (start, used) = (n + 1, 0);
+                continue;
+            }
+            if used + shown_width(c) > width && n > start {
+                rows.push(start..n);
+                (start, used) = (n, 0);
+            }
+            used += shown_width(c);
+        }
+        rows.push(start..self.text.len());
+        rows
+    }
+
+    /// 커서의 줄과 열.
+    pub fn place(&self, rows: &[Range<usize>]) -> (usize, usize) {
+        let row = rows.partition_point(|r| r.start <= self.cursor).saturating_sub(1);
+        (row, self.text[rows[row].start..self.cursor].chars().map(shown_width).sum())
+    }
+
+    /// 열을 지키면서 화면의 줄 단위로 옮긴다.
+    pub fn move_rows(&mut self, delta: isize, width: usize) {
+        let rows = self.rows(width);
+        let (row, column) = self.place(&rows);
+        let to = row.saturating_add_signed(delta).min(rows.len() - 1);
+        let mut used = 0;
+        let passed = |(_, c): &(usize, char)| {
+            used += shown_width(*c);
+            used <= column
+        };
+        let line = &self.text[rows[to].clone()];
+        let skipped: usize = line.char_indices().take_while(passed).map(|(_, c)| c.len_utf8()).sum();
+        self.cursor = rows[to].start + skipped;
+        // 접힌 줄의 끝은 다음 줄의 처음과 같은 자리다.
+        if to != row && rows.get(to + 1).is_some_and(|next| next.start == self.cursor) {
+            self.cursor = self.previous();
+        }
     }
 
     fn before(&self) -> &str {
@@ -92,6 +155,11 @@ impl LineEdit {
         self.text.replace_range(start..self.cursor, "");
         self.cursor = start;
     }
+}
+
+/// `text::clean`이 보여 주는 폭.
+fn shown_width(c: char) -> usize {
+    if c == '\t' { 2 } else { c.width().unwrap_or(1) }
 }
 
 #[cfg(test)]
@@ -172,6 +240,33 @@ mod tests {
     #[test]
     fn insert_cleans_pasted_text() {
         assert_eq!(line("a\r\nb\rc\td\x1b[0m\0").text(), "a\nb\nc\td[0m");
+    }
+
+    #[test]
+    fn moves_over_wrapped_rows() {
+        let mut l = line("가나다라\n\na\tb");
+        l.multiline = true;
+        let rows = l.rows(5);
+        assert_eq!(rows, [0..6, 6..12, 13..13, 14..17]);
+        assert_eq!(l.place(&rows), (3, 4));
+        l.move_rows(-1, 5);
+        assert_eq!(l.place(&rows), (2, 0));
+        l.move_rows(-9, 5);
+        assert_eq!(l.cursor(), 0);
+        l.move_rows(9, 5);
+        press(&mut l, KeyCode::End);
+        assert_eq!(l.cursor(), 17);
+        press(&mut l, KeyCode::Home);
+        assert_eq!(l.cursor(), 14);
+        l.set("abcde12");
+        l.move_rows(-1, 5);
+        assert_eq!(l.cursor(), 2);
+        l.set("abcdefgh\nabcdef");
+        l.cursor = 5;
+        press(&mut l, KeyCode::End);
+        assert_eq!(l.cursor(), 8);
+        ctrl(&mut l, 'u');
+        assert_eq!(l.text(), "\nabcdef");
     }
 
     #[test]

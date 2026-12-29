@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 
-use super::panels::Area;
 use super::*;
 
 fn target(id: &str) -> Target {
@@ -84,6 +83,10 @@ fn press(app: &mut App, input: &str, burst: bool) -> Vec<Effect> {
             ("<C-c>", KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             ("<C-d>", KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
             ("<C-u>", KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            ("<C-a>", KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            ("<C-r>", KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            ("<C-s>", KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+            ("<C-x>", KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
         ];
         let found = special.into_iter().find(|(name, _)| rest.starts_with(name));
         let (length, key) =
@@ -314,7 +317,7 @@ fn opens_console_entries() {
 fn pager(app: &App) -> &Pager {
     match app.popup.as_ref().unwrap() {
         Popup::Request { pager, .. } | Popup::Output { pager } => pager,
-        Popup::Tabs { .. } => panic!("expected a pager"),
+        Popup::Tabs { .. } | Popup::Styles { .. } => panic!("expected a pager"),
     }
 }
 
@@ -784,7 +787,8 @@ fn opens_styles_on_narrow_screens() {
             box_model: json!({ "model": { "width": 7, "height": 8 } }),
         },
     );
-    assert_eq!(pager(&app).lines, ["7 × 8"]);
+    assert_eq!(app.styles_all[0].text, "7 × 8");
+    assert!(matches!(app.popup, Some(Popup::Styles { .. })));
 }
 
 #[test]
@@ -839,7 +843,7 @@ fn manages_storage() {
     assert_eq!(keys(&mut app, "dd"), [delete]);
     keys(&mut app, "<CR>");
     assert!(pager(&app).lines.contains(&"  \"a\": 1".to_string()));
-    keys(&mut app, "q1");
+    keys(&mut app, "q3");
     assert!(keys(&mut app, "dd").is_empty() && app.status_is_error);
 }
 
@@ -879,4 +883,228 @@ fn reloads_and_navigates() {
     );
     assert_eq!(keys(&mut app, ":goto<CR>"), []);
     assert!(app.status_is_error);
+}
+
+// --- 편집 ---
+
+/// `.a { color: red; /* margin: 1px; */ width: 3px }`가 적용된 요소의 스타일 화면.
+fn styled() -> App {
+    let mut app = app();
+    assert_eq!(keys(&mut app, "s"), [Effect::LoadStyles(1)]);
+    assert_eq!(done(&mut app, rule()), []);
+    app
+}
+
+fn rule() -> Outcome {
+    let at = |from: usize, to: usize| json!({ "startLine": 2, "startColumn": from, "endLine": 2, "endColumn": to });
+    let property =
+        |name: &str, value: &str, range: Value| json!({ "name": name, "value": value, "range": range });
+    let mut off = property("margin", "1px", at(16, 34));
+    off["disabled"] = true.into();
+    let style = json!({ "styleSheetId": "s", "range": at(3, 46), "cssText": " color: red; /* margin: 1px; */ width: 3px ",
+        "cssProperties": [property("color", "red", at(4, 15)), off, property("width", "3px", at(35, 45))] });
+    let inline = json!({ "styleSheetId": "i", "range": { "startLine": 0, "startColumn": 0, "endLine": 0, "endColumn": 0 },
+        "cssText": "", "cssProperties": [] });
+    let rule = json!({ "matchingSelectors": [0], "rule": { "origin": "regular", "style": style,
+        "selectorList": { "selectors": [{ "text": ".a" }] } } });
+    let browser = json!({ "rule": { "origin": "user-agent", "selectorList": { "text": "html" },
+        "style": { "cssProperties": [{ "name": "display", "value": "block" }] } } });
+    let matched = json!({ "inlineStyle": inline, "matchedCSSRules": [browser, rule] });
+    Outcome::Styles { node: 1, matched, box_model: Value::Null }
+}
+
+fn css(effects: Vec<Effect>) -> (String, String) {
+    match effects.into_iter().next() {
+        Some(Effect::Edit(Edit::Style { sheet, text, .. })) => (sheet, text),
+        other => panic!("expected a style edit: {other:?}"),
+    }
+}
+
+fn edited(app: &mut App, effects: Vec<Effect>) -> Vec<Effect> {
+    match effects.into_iter().next() {
+        Some(Effect::Edit(edit)) => done(app, Outcome::Edited { edit, result: Ok(()) }),
+        other => panic!("expected an edit: {other:?}"),
+    }
+}
+
+#[test]
+fn edits_a_declaration() {
+    let mut app = styled();
+    // element.style { / } / .a { / color
+    keys(&mut app, "jjj<CR>");
+    assert_eq!((app.mode, app.prompt.text()), (Mode::Edit, "color: red"));
+    let effects = keys(&mut app, "<BS><BS><BS>blue<CR>");
+    assert_eq!(css(effects), ("s".into(), " color: blue; /* margin: 1px; */ width: 3px ".into()));
+    assert!(app.mode == Mode::Normal && matches!(app.popup, Some(Popup::Styles { .. })));
+}
+
+#[test]
+fn an_unchanged_or_cancelled_declaration_is_left_alone() {
+    let mut app = styled();
+    assert_eq!(keys(&mut app, "jjj<CR><CR>"), []);
+    assert_eq!(keys(&mut app, "<CR>x<Esc>"), []);
+    assert_eq!(app.mode, Mode::Normal);
+    assert_eq!(keys(&mut app, "<CR><C-u>blue<CR>"), [], "a declaration needs a colon");
+    assert!(app.status_is_error && app.mode == Mode::Edit && app.prompt.text() == "blue");
+}
+
+#[test]
+fn an_emptied_declaration_is_removed() {
+    let mut app = styled();
+    let effects = keys(&mut app, "jjj<CR><C-u><CR>");
+    assert_eq!(css(effects).1, "  /* margin: 1px; */ width: 3px ");
+    assert_eq!(css(keys(&mut styled(), "jjjdd")).1, "  /* margin: 1px; */ width: 3px ");
+}
+
+#[test]
+fn adds_a_declaration() {
+    let effects = keys(&mut styled(), "atop: 0<CR>");
+    assert_eq!(css(effects), ("i".into(), "top: 0;".into()));
+    let effects = keys(&mut styled(), "jjatop: 0;<CR>");
+    assert_eq!(css(effects).1, " color: red; /* margin: 1px; */ width: 3px; top: 0; ");
+}
+
+#[test]
+fn toggles_a_declaration() {
+    assert_eq!(css(keys(&mut styled(), "jjj ")).1, " /* color: red; */ /* margin: 1px; */ width: 3px ");
+    assert_eq!(css(keys(&mut styled(), "jjjj ")).1, " color: red; margin: 1px; width: 3px ");
+}
+
+#[test]
+fn nudges_numbers_one_at_a_time() {
+    let mut app = styled();
+    let effects = keys(&mut app, "jjjjj<C-a><C-a>");
+    assert_eq!(effects.len(), 1, "the second edit would use positions from before the first one");
+    assert!(css(effects).1.ends_with("width: 4px; "), "{:?}", app.status);
+    let mut app = styled();
+    let effects = keys(&mut app, "jjjjj<C-x>");
+    assert_eq!(edited(&mut app, effects), [Effect::LoadStyles(1)]);
+    done(&mut app, rule());
+    assert_eq!(keys(&mut app, "<C-x>").len(), 1);
+}
+
+#[test]
+fn browser_styles_are_read_only() {
+    let mut app = styled();
+    for key in ["<CR>", "a", " ", "dd"] {
+        assert_eq!(keys(&mut app, &format!("G{key}")), [], "{key}");
+        assert!(app.status_is_error && app.mode == Mode::Normal, "{key}");
+    }
+}
+
+#[test]
+fn the_full_style_text_returns_to_the_style_list() {
+    let mut app = styled();
+    assert_eq!(keys(&mut app, "jjjyy"), export(ExportItem::Text("color: red;".into())));
+    keys(&mut app, "v");
+    assert!(pager(&app).text.contains(".a {\n  color: red;\n"), "{}", pager(&app).text);
+    keys(&mut app, "q");
+    assert!(matches!(app.popup, Some(Popup::Styles { cursor: 3, .. })));
+    keys(&mut app, "q");
+    assert!(app.popup.is_none());
+}
+
+#[test]
+fn edits_html() {
+    let mut app = app();
+    keys(&mut app, "jjj");
+    assert_eq!(keys(&mut app, "e"), [Effect::LoadHtml(4)]);
+    done(&mut app, Outcome::Html { node: 4, result: Ok("<ul>\n</ul>".into()) });
+    assert!(app.mode == Mode::Edit && app.editor().is_some());
+    assert_eq!(keys(&mut app, "x<CR>"), [], "Enter adds a line");
+    assert_eq!(app.prompt.text(), "x\n<ul>\n</ul>");
+    let effects = keys(&mut app, "<C-s>");
+    assert_eq!(effects, [Effect::Edit(Edit::Html { node: 4, html: "x\n<ul>\n</ul>".into() })]);
+    // Chrome은 답하기 전에 바뀐 노드를 알린다.
+    event(&mut app, "DOM.childNodeRemoved", json!({ "parentNodeId": 2, "nodeId": 4 }));
+    let node = el(30, "ol", vec![]);
+    event(&mut app, "DOM.childNodeInserted", json!({ "parentNodeId": 2, "previousNodeId": 3, "node": node }));
+    edited(&mut app, effects);
+    assert_eq!(app.dom.selected, 30);
+    assert!(app.status.contains('u'), "{}", app.status);
+    assert_eq!(keys(&mut app, "u"), [Effect::Edit(Edit::Undo)]);
+    assert_eq!(keys(&mut app, "u"), []);
+    assert!(app.status_is_error);
+    assert_eq!(keys(&mut app, "<C-r>"), [Effect::Edit(Edit::Redo)]);
+}
+
+#[test]
+fn edited_html_is_not_lost_by_accident() {
+    let mut app = app();
+    keys(&mut app, "e");
+    done(&mut app, Outcome::Html { node: 1, result: Ok("<html>".into()) });
+    keys(&mut app, "x<Esc>");
+    assert_eq!((app.mode, app.prompt.text()), (Mode::Edit, "x<html>"));
+    keys(&mut app, "y<Esc><Esc>");
+    assert_eq!(app.mode, Mode::Normal);
+
+    let edit = Edit::Html { node: 1, html: "typed".into() };
+    done(&mut app, Outcome::Edited { edit, result: Err("no".into()) });
+    assert!(app.mode == Mode::Edit && app.prompt.text() == "typed" && app.status_is_error);
+}
+
+#[test]
+fn late_html_does_not_interrupt() {
+    let mut app = app();
+    keys(&mut app, "e2i");
+    done(&mut app, Outcome::Html { node: 1, result: Ok("<html>".into()) });
+    assert_eq!(app.mode, Mode::Insert);
+    let mut app = self::app();
+    keys(&mut app, "ej");
+    done(&mut app, Outcome::Html { node: 1, result: Ok("<html>".into()) });
+    assert_eq!(app.mode, Mode::Normal, "another node was selected meanwhile");
+}
+
+#[test]
+fn deletes_nodes_and_stays_in_place() {
+    let mut app = app();
+    assert_eq!(press(&mut app, "ddu ", true), [], "a paste must not change the page");
+    let effects = keys(&mut app, "jjjdd");
+    assert_eq!(effects.last(), Some(&Effect::Edit(Edit::Remove(4))));
+    event(&mut app, "DOM.childNodeRemoved", json!({ "parentNodeId": 2, "nodeId": 4 }));
+    edited(&mut app, effects.into_iter().rev().collect());
+    assert_eq!(app.dom.selected, 7, "the next sibling takes its place");
+}
+
+#[test]
+fn shows_a_whole_node() {
+    let mut app = app();
+    let whole = |node| vec![Effect::Export { item: ExportItem::OuterHtml(node), to: Destination::Popup }];
+    assert_eq!(keys(&mut app, "v"), whole(1));
+    keys(&mut app, "jj");
+    assert_eq!(keys(&mut app, "<CR>"), whole(3), "Enter has nothing to unfold here");
+}
+
+#[test]
+fn edits_storage_values() {
+    let mut app = app();
+    keys(&mut app, "5");
+    let item = |area, value: &str| StorageItem {
+        area,
+        key: "k".into(),
+        value: value.into(),
+        scope: None,
+        flags: String::new(),
+    };
+    let rows = [Area::Local, Area::Cookies].map(|area| StorageRow::Item(item(area, "1")));
+    done(&mut app, Outcome::Storage(rows.to_vec()));
+    let set = Effect::SetStorage { origin: "http://a".into(), item: item(Area::Local, "21") };
+    assert_eq!(keys(&mut app, "e2<C-s>"), [set]);
+    assert_eq!(keys(&mut app, "je"), []);
+    assert!(app.status_is_error, "cookies cannot be edited");
+}
+
+#[test]
+fn the_styles_pane_keeps_its_place_for_the_same_element() {
+    let mut app = app();
+    app.update(Msg::Resize(120, 5));
+    done(&mut app, rule());
+    keys(&mut app, "J");
+    assert!(app.styles_scroll > 0);
+    done(&mut app, rule());
+    assert!(app.styles_scroll > 0, "the page changed the same element");
+    keys(&mut app, "j");
+    let Outcome::Styles { matched, box_model, .. } = rule() else { unreachable!() };
+    done(&mut app, Outcome::Styles { node: 2, matched, box_model });
+    assert_eq!(app.styles_scroll, 0);
 }

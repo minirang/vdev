@@ -10,9 +10,25 @@ const MAX_TEXT: usize = 1 << 20;
 const MAX_JSON: usize = 2 << 20;
 
 pub enum Popup {
-    Tabs { targets: Vec<Target>, cursor: usize, search: Option<SearchState> },
-    Request { serial: u64, body: BodyState, pager: Pager },
-    Output { pager: Pager },
+    Tabs {
+        targets: Vec<Target>,
+        cursor: usize,
+        search: Option<SearchState>,
+    },
+    Request {
+        serial: u64,
+        body: BodyState,
+        pager: Pager,
+    },
+    Output {
+        pager: Pager,
+    },
+    /// 선택한 요소의 스타일을 고친다. 줄은 `App::styles_all`에 있다.
+    Styles {
+        cursor: usize,
+        top: usize,
+        search: Option<SearchState>,
+    },
 }
 
 /// 응답 본문의 원본 바이트.

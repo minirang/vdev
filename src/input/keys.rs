@@ -60,6 +60,22 @@ pub enum Action {
     Escape,
     Interrupt,
     Help,
+    Edit,
+    Whole,
+    Add,
+    Toggle,
+    Undo,
+    Redo,
+    Increase,
+    Decrease,
+}
+
+impl Action {
+    /// 데이터나 페이지를 바꾸는 키. 붙여넣은 글자로는 동작하지 않게 한다.
+    pub fn is_risky(self) -> bool {
+        use Action::*;
+        matches!(self, Quit | Delete | Reload | HardReload | Toggle | Undo | Redo | Increase | Decrease)
+    }
 }
 
 /// Normal 모드의 키 해석기. `gg`, `yy`처럼 이어지는 키의 첫 글자를 기억한다.
@@ -99,6 +115,9 @@ impl Keys {
                 'c' => Some(Action::Interrupt),
                 'd' => Some(Action::HalfDown),
                 'u' => Some(Action::HalfUp),
+                'r' => Some(Action::Redo),
+                'a' => Some(Action::Increase),
+                'x' => Some(Action::Decrease),
                 _ => None,
             };
         }
@@ -138,13 +157,18 @@ impl Keys {
             (None, 'n') => Some(Action::NextHit),
             (None, 'N') => Some(Action::PrevHit),
             (None, 'q') => Some(Action::Quit),
+            (None, 'e') => Some(Action::Edit),
+            (None, 'v') => Some(Action::Whole),
+            (None, 'a') => Some(Action::Add),
+            (None, ' ') => Some(Action::Toggle),
+            (None, 'u') => Some(Action::Undo),
             _ => None,
         }
     }
 }
 
 /// 한글 입력 상태에서 친 두벌식 자모를 같은 자리의 QWERTY 키로 바꾼다.
-fn from_hangul(c: char, shift: bool) -> char {
+pub fn from_hangul(c: char, shift: bool) -> char {
     const HANGUL: &str = "ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡ";
     const QWERTY: &str = "qwertyuiopasdfghjklzxcvbnm";
     let key = HANGUL.chars().zip(QWERTY.chars()).find(|(jamo, _)| *jamo == c);
@@ -194,6 +218,11 @@ mod tests {
             ('6', Show(View::Performance)),
             ('f', NextFilter),
             ('R', HardReload),
+            ('e', Edit),
+            ('ㄷ', Edit),
+            ('v', Whole),
+            (' ', Toggle),
+            ('u', Undo),
         ] {
             assert_eq!(feed(&key.to_string()), [Some(want)], "{key}");
         }
@@ -208,7 +237,7 @@ mod tests {
         ] {
             assert_eq!(press(code, KeyModifiers::NONE), Some(want), "{code:?}");
         }
-        for (key, want) in [('d', HalfDown), ('u', HalfUp), ('c', Interrupt)] {
+        for (key, want) in [('d', HalfDown), ('u', HalfUp), ('c', Interrupt), ('r', Redo), ('a', Increase)] {
             assert_eq!(press(KeyCode::Char(key), KeyModifiers::CONTROL), Some(want), "ctrl-{key}");
         }
         assert_eq!(press(KeyCode::Char('j'), KeyModifiers::ALT), None);

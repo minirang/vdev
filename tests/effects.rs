@@ -7,6 +7,7 @@ use common::{Route, TestChrome, serve};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::{Semaphore, SemaphorePermit};
+use vdev::app::Mode;
 use vdev::app::console::Level;
 use vdev::app::network::to_curl;
 use vdev::app::panels::StorageRow;
@@ -82,6 +83,11 @@ impl Session {
                 ("<CR>", KeyEvent::from(KeyCode::Enter)),
                 ("<Esc>", KeyEvent::from(KeyCode::Esc)),
                 ("<C-c>", KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                ("<C-a>", KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+                ("<C-e>", KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+                ("<C-r>", KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+                ("<C-s>", KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
+                ("<C-u>", KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
             ];
             let found = special.into_iter().find(|(name, _)| rest.starts_with(name));
             let (length, key) = found
@@ -573,4 +579,129 @@ async fn reloads_and_navigates() {
     s.until("second page", |app| app.dom.rows().iter().any(|r| r.label == "<p>two</p>")).await;
     s.keys(":goto 127.0.0.1:1<CR>");
     s.until("failure", |app| app.status_is_error).await;
+}
+
+/// 스타일 화면에서 `text`가 든 줄로 간다.
+async fn go_to_style(s: &mut Session, text: &str) {
+    s.until(text, |app| app.styles_all.iter().any(|l| l.text.contains(text))).await;
+    let at = s.app.styles_all.iter().position(|l| l.text.contains(text)).unwrap();
+    s.keys("gg");
+    s.keys(&"j".repeat(at));
+}
+
+/// 페이지에서 직접 확인한다. 콘솔에 입력하면 스타일 화면이 닫히기 때문에 다시 연다.
+async fn computed(s: &mut Session, want: &str) {
+    s.js_until(
+        "(c => [c.color, c.width, c.top].join(' '))(getComputedStyle(document.querySelector('p')))",
+        want,
+    )
+    .await;
+    s.keys("1s");
+}
+
+#[tokio::test]
+async fn edits_styles_in_the_page() {
+    let html =
+        "<style>\n/* 한글😀 */ p { color: red; width: 10px !important }\np { top: 1px }</style><p>x</p>";
+    let mut s = Session::open(html).await;
+    s.keys("/p<CR>");
+    s.until("hit", |app| app.search().is_some()).await;
+    let row = s.labels().iter().position(|l| *l == "<p>x</p>").unwrap();
+    s.keys("gg");
+    s.keys(&"j".repeat(row));
+    s.keys("s");
+    go_to_style(&mut s, "color: red").await;
+    s.keys("<CR><C-u>color: blue<CR>");
+    go_to_style(&mut s, "color: blue").await;
+    go_to_style(&mut s, "width: 10px").await;
+    s.keys("<C-a>");
+    go_to_style(&mut s, "width: 11px !important").await;
+    s.keys("atop: 7px !important<CR>");
+    go_to_style(&mut s, "top: 7px").await;
+    computed(&mut s, "rgb(0, 0, 255) 11px 7px").await;
+
+    go_to_style(&mut s, "color: blue").await;
+    s.keys(" ");
+    s.until("off", |app| app.styles_all.iter().any(|l| l.source == "꺼짐")).await;
+    computed(&mut s, "rgb(0, 0, 0) 11px 7px").await;
+    go_to_style(&mut s, "color: blue").await;
+    s.keys(" ");
+    s.until("on", |app| !app.styles_all.iter().any(|l| l.source == "꺼짐")).await;
+    go_to_style(&mut s, "top: 7px").await;
+    s.keys("dd");
+    s.until("deleted", |app| !app.styles_all.iter().any(|l| l.text.contains("7px"))).await;
+    computed(&mut s, "rgb(0, 0, 255) 11px 1px").await;
+    go_to_style(&mut s, "element.style").await;
+    s.keys("awidth: 50px !important<CR>");
+    go_to_style(&mut s, "width: 50px").await;
+    computed(&mut s, "rgb(0, 0, 255) 50px 1px").await;
+
+    for want in ["rgb(0, 0, 255) 11px 1px", "rgb(0, 0, 255) 11px 7px", "rgb(0, 0, 0) 11px 7px"] {
+        s.keys("u");
+        s.until("undo", |app| app.status.contains("되돌렸습니다") || app.status_is_error).await;
+        computed(&mut s, want).await;
+    }
+    go_to_style(&mut s, "width: 11px").await;
+    s.keys("<CR>} b {<CR>");
+    s.until("rejected", |app| app.status_is_error).await;
+    s.keys("<Esc><Esc>");
+    computed(&mut s, "rgb(0, 0, 0) 11px 7px").await;
+}
+
+#[tokio::test]
+async fn edits_html_in_the_page() {
+    let mut s = Session::open("<main><p>a</p><ul><li>1</li></ul><b>z</b></main>").await;
+    let body = "document.querySelector('main').innerHTML";
+    let row = |s: &Session, label: &str| s.labels().iter().position(|l| *l == label);
+    s.keys("/main<CR>");
+    s.until("hit", |app| app.search().is_some()).await;
+    let main = row(&s, "<main>").unwrap();
+    s.keys("l");
+    s.until("children", |app| app.dom.rows().iter().any(|r| r.label == "<p>a</p>")).await;
+    let edit = async |s: &mut Session, label: &str, typed: &str| {
+        let at = s.labels().iter().position(|l| *l == label).unwrap();
+        s.keys("1gg");
+        s.keys(&"j".repeat(at));
+        s.keys("e");
+        s.until("editor", |app| app.mode == Mode::Edit).await;
+        s.keys(typed);
+        s.until("edited", |app| app.status.contains("고쳤습니다") || app.status_is_error).await;
+        assert!(!s.app.status_is_error, "{}", s.app.status);
+    };
+    let selected = |s: &Session| s.app.dom.rows()[s.app.cursor()].label.clone();
+    let (h2, rest) = ("<h2 id=\"n\">new</h2>", "<i>y</i><b>z</b>");
+    edit(&mut s, "<p>a</p>", &format!("<C-e><C-u>{h2}<C-s>")).await;
+    assert_eq!(selected(&s), h2, "the new node takes the place of the old one");
+    edit(&mut s, "<b>z</b>", "<i>y</i><C-s>").await;
+    assert_eq!(selected(&s), "<b>z</b>", "the page keeps nodes that did not change");
+    s.js_until(body, &format!("{h2}<ul><li>1</li></ul>{rest}")).await;
+
+    let at = row(&s, "<ul>").unwrap();
+    s.keys("1gg");
+    s.keys(&"j".repeat(at));
+    s.keys("dd");
+    s.until("removed", |app| app.status.contains("지웠습니다")).await;
+    assert_eq!(selected(&s), "<i>y</i>");
+    s.js_until(body, &format!("{h2}{rest}")).await;
+    s.keys("1uuu");
+    s.js_until(body, "<p>a</p><ul><li>1</li></ul><b>z</b>").await;
+    s.keys("1<C-r>");
+    s.js_until(body, &format!("{h2}<ul><li>1</li></ul><b>z</b>")).await;
+
+    s.keys("1gg");
+    s.keys(&"j".repeat(main));
+    s.keys("v");
+    s.until("whole", |app| output(app).is_some_and(|o| o.contains("<li>1</li>"))).await;
+}
+
+#[tokio::test]
+async fn edits_storage_in_the_page() {
+    let mut s = Session::open("<script>localStorage.k = 'old'</script>").await;
+    s.keys("5");
+    let find = |app: &App| app.storage.iter().position(|r| matches!(r, StorageRow::Item(i) if i.key == "k"));
+    s.until("storage", |app| find(app).is_some()).await;
+    let at = find(&s.app).unwrap();
+    s.keys(&"j".repeat(at));
+    s.keys("e한글<CR><C-s>");
+    s.js_until("localStorage.k", "한글\nold").await;
 }

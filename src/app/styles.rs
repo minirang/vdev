@@ -1,6 +1,8 @@
 //! 선택한 요소에 적용된 CSS. `CSS.getMatchedStylesForNode` 응답을 우선순위가 높은 규칙부터 줄로 바꾼다.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -17,17 +19,129 @@ pub enum StyleKind {
 pub struct StyleLine {
     pub kind: StyleKind,
     pub text: String,
-    /// 규칙이 있는 파일과 줄.
+    /// 규칙이 있는 파일과 줄. 선언이면 적용되지 않는 이유.
     pub source: String,
+    /// 이 줄이 속한 규칙. 브라우저 기본값처럼 고칠 수 없으면 `None`.
+    pub block: Option<Arc<Block>>,
+    /// 선언이 `block.text`에서 차지하는 자리.
+    pub span: Option<Range<usize>>,
+}
+
+/// 스타일시트에 적힌 `{}` 안의 내용과 그 위치.
+#[derive(Debug, PartialEq)]
+pub struct Block {
+    pub sheet: String,
+    pub range: Value,
+    pub text: String,
+}
+
+impl Block {
+    fn new(style: &Value) -> Option<Arc<Block>> {
+        let sheet = style["styleSheetId"].as_str()?.into();
+        let text = style["cssText"].as_str()?.into();
+        let range = Some(&style["range"]).filter(|r| r.is_object())?.clone();
+        Some(Arc::new(Block { sheet, range, text }))
+    }
+
+    /// 스타일시트의 줄과 열(UTF-16)을 `text`의 바이트 위치로 바꾼다.
+    fn offset(&self, line: &Value, column: &Value) -> Option<usize> {
+        let (first, indent) = (self.range["startLine"].as_u64()?, self.range["startColumn"].as_u64()?);
+        let line = line.as_u64()?.checked_sub(first)? as usize;
+        let column = column.as_u64()?;
+        let (start, column) = match line {
+            0 => (0, column.checked_sub(indent)?),
+            n => (self.text.match_indices('\n').nth(n - 1)?.0 + 1, column),
+        };
+        let mut left = column as usize;
+        for (n, c) in self.text[start..].char_indices() {
+            if left == 0 {
+                return Some(start + n);
+            }
+            left = left.checked_sub(c.len_utf16())?;
+        }
+        (left == 0).then_some(self.text.len())
+    }
+
+    fn span(&self, range: &Value) -> Option<Range<usize>> {
+        let start = self.offset(&range["startLine"], &range["startColumn"])?;
+        let end = self.offset(&range["endLine"], &range["endColumn"])?;
+        self.text.get(start..end)?.contains(':').then_some(start..end)
+    }
+
+    /// `이름: 값` 형태의 선언과, 주석으로 꺼 두었는지.
+    pub fn declaration(&self, span: &Range<usize>) -> (String, bool) {
+        let text = self.text[span.clone()].trim();
+        let commented = text.strip_prefix("/*").and_then(|t| t.strip_suffix("*/"));
+        let declaration = commented.unwrap_or(text).trim().trim_end_matches([';', ' ']);
+        (declaration.into(), commented.is_some())
+    }
+
+    pub fn replace(&self, span: Range<usize>, new: &str) -> String {
+        let (before, after) = (&self.text[..span.start], &self.text[span.end..]);
+        let semicolon = if new.is_empty() || is_closed(before) { "" } else { ";" };
+        format!("{before}{semicolon}{new}{after}")
+    }
+
+    pub fn append(&self, new: &str) -> String {
+        let body = self.text.trim_end();
+        let (semicolon, tail) = (if is_closed(body) { "" } else { ";" }, &self.text[body.len()..]);
+        // 여러 줄로 쓴 규칙이면 마지막 줄의 들여쓰기를 따른다.
+        let last = body.rfind('\n').map(|n| &body[n..]);
+        let gap = match last {
+            Some(line) => &line[..line.len() - line.trim_start().len()],
+            None if body.is_empty() => "",
+            None => " ",
+        };
+        format!("{body}{semicolon}{gap}{new}{tail}")
+    }
+}
+
+/// 뒤에 선언을 바로 붙여도 되는지. 마지막 선언에는 `;`이 없을 수 있다.
+fn is_closed(css: &str) -> bool {
+    let mut css = css.trim_end();
+    while let Some(start) = css.strip_suffix("*/").and_then(|c| c.rfind("/*")) {
+        css = css[..start].trim_end();
+    }
+    css.is_empty() || css.ends_with(';')
+}
+
+/// 값의 첫 숫자를 한 단계 올리거나 내린다. 색상 코드나 이름에 든 숫자는 건너뛴다.
+pub fn nudge(declaration: &str, up: bool) -> Option<String> {
+    let value = declaration.find(':')? + 1;
+    let bytes = declaration.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'#' | b'.' | 0x80..);
+    let is_start = |n: usize| {
+        let digit = |n: usize| bytes.get(n).is_some_and(u8::is_ascii_digit);
+        let number = digit(n) || bytes[n] == b'.' && digit(n + 1);
+        let before = bytes[n - 1];
+        number && !word(before) && !(before == b'-' && (word(bytes[n - 2]) || bytes[n - 2] == b'-'))
+    };
+    let digits = (value..bytes.len()).find(|n| is_start(*n))?;
+    let start = if bytes[digits - 1] == b'-' { digits - 1 } else { digits };
+    let length = bytes[digits..].iter().take_while(|b| b.is_ascii_digit() || **b == b'.').count();
+    let (number, rest) = (&declaration[start..digits + length], &declaration[digits + length..]);
+    let decimals = number.split_once('.').map_or(0, |(_, d)| d.len());
+    let name = declaration[..value - 1].trim();
+    let unitless = !rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '%');
+    let fine = decimals > 0 || unitless && matches!(name, "opacity" | "line-height" | "scale" | "zoom");
+    let (step, decimals) = if fine { (0.1, decimals.max(1)) } else { (1.0, 0) };
+    let next = number.parse::<f64>().ok()? + if up { step } else { -step };
+    let mut text = format!("{next:.decimals$}");
+    if fine {
+        text.truncate(text.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    let text = if text == "-0" { "0" } else { &text };
+    Some(format!("{}{text}{rest}", &declaration[..start]))
 }
 
 fn line(kind: StyleKind, text: impl Into<String>) -> StyleLine {
-    StyleLine { kind, text: text.into(), source: String::new() }
+    StyleLine { kind, text: text.into(), source: String::new(), block: None, span: None }
 }
 
 struct Rule {
     selector: String,
     source: String,
+    block: Option<Arc<Block>>,
     properties: Vec<Property>,
 }
 
@@ -36,7 +150,9 @@ struct Property {
     value: String,
     longhands: Vec<String>,
     important: bool,
-    disabled: bool,
+    /// 적용되지 않는 이유.
+    disabled: Option<&'static str>,
+    span: Option<Range<usize>>,
 }
 
 /// `sheets`는 스타일시트 id에서 URL을 찾는 표. `brief`면 많은 CSS 변수를 한 줄로 접는다.
@@ -64,7 +180,7 @@ pub fn style_lines(
         for important in [true, false] {
             for (r, rule) in group.iter().enumerate() {
                 for (p, property) in rule.properties.iter().enumerate().rev() {
-                    if property.important == important && !property.disabled {
+                    if property.important == important && property.disabled.is_none() {
                         let fresh =
                             property.longhands.iter().filter(|n| decided.insert((*n).clone())).count();
                         if fresh > 0 {
@@ -82,6 +198,7 @@ pub fn style_lines(
         }
         out.push(StyleLine {
             source: rule.source.clone(),
+            block: rule.block.clone(),
             ..line(StyleKind::Selector, format!("{} {{", rule.selector))
         });
         let variables = rule.properties.iter().filter(|p| p.name.starts_with("--")).count();
@@ -94,9 +211,14 @@ pub fn style_lines(
                 continue;
             }
             let kind = if winners.contains(&(r, p)) { StyleKind::Property } else { StyleKind::Overridden };
-            out.push(line(kind, format!("  {}: {};", property.name, property.value)));
+            out.push(StyleLine {
+                source: property.disabled.unwrap_or_default().into(),
+                block: rule.block.clone().filter(|_| property.span.is_some()),
+                span: property.span.clone(),
+                ..line(kind, format!("  {}: {};", property.name, property.value))
+            });
         }
-        out.push(line(StyleKind::Selector, "}"));
+        out.push(StyleLine { block: rule.block.clone(), ..line(StyleKind::Selector, "}") });
     }
     out
 }
@@ -126,9 +248,11 @@ fn box_lines(model: &Value) -> Vec<StyleLine> {
 fn element_rules(matched: &Value, inline: &str, sheets: &HashMap<String, String>) -> Vec<Rule> {
     let mut rules = Vec::new();
     let mut add = |selector: &str, source: String, style: &Value| {
-        let properties = properties(style);
-        if !properties.is_empty() {
-            rules.push(Rule { selector: selector.into(), source, properties });
+        let block = Block::new(style);
+        let properties = properties(style, block.as_deref());
+        // 빈 규칙도 선언을 넣을 수 있게 남긴다.
+        if !properties.is_empty() || block.is_some() {
+            rules.push(Rule { selector: selector.into(), source, block, properties });
         }
     };
     add(inline, String::new(), &matched["inlineStyle"]);
@@ -162,7 +286,7 @@ fn source(style: &Value, sheets: &HashMap<String, String>) -> String {
     }
 }
 
-fn properties(style: &Value) -> Vec<Property> {
+fn properties(style: &Value, block: Option<&Block>) -> Vec<Property> {
     let all = array(&style["cssProperties"]);
     // 작성한 선언에는 위치가 있다. 위치 없는 항목은 Chrome이 풀어 쓴 중복이다.
     let written = all.iter().any(|p| p["range"].is_object());
@@ -176,13 +300,18 @@ fn properties(style: &Value) -> Vec<Property> {
             if longhands.is_empty() {
                 longhands.push(name.clone());
             }
-            let disabled = p["disabled"] == true || p["parsedOk"] == false;
+            let disabled = match () {
+                _ if p["disabled"] == true => Some("꺼짐"),
+                _ if p["parsedOk"] == false => Some("잘못된 값"),
+                _ => None,
+            };
             Property {
                 name,
                 value: text(&p["value"]),
                 longhands,
                 important: p["important"] == true,
                 disabled,
+                span: block.and_then(|b| b.span(&p["range"])),
             }
         })
         .collect()
@@ -309,5 +438,62 @@ mod tests {
             "border": [11, 8, 754, 8, 754, 72, 11, 72], "margin": [8, 7, 756, 7, 756, 73, 8, 73], "width": 743, "height": 64 } });
         let lines = style_lines(&json!({}), &model, &HashMap::new(), true);
         assert_eq!(draw(&lines), ["743 × 64", "margin: 1 2 1 3", "padding: 4 4 4 4"]);
+    }
+
+    fn block(text: &str) -> Block {
+        let range = json!({ "startLine": 1, "startColumn": 6, "endLine": 9, "endColumn": 0 });
+        Block { sheet: "s".into(), range, text: text.into() }
+    }
+
+    #[test]
+    fn finds_declarations_by_utf16_position() {
+        let block = block(" /* 😀 */ a: 1;\n  b: '가😀'; c: 2");
+        let span = |line, from, to| {
+            let range = json!({ "startLine": line, "startColumn": from, "endLine": line, "endColumn": to });
+            block.span(&range).map(|s| block.text[s].to_string())
+        };
+        assert_eq!(span(1, 16, 21).as_deref(), Some("a: 1;"));
+        assert_eq!(span(2, 2, 11).as_deref(), Some("b: '가😀';"));
+        assert_eq!(span(2, 12, 16).as_deref(), Some("c: 2"));
+        assert_eq!((span(2, 12, 17), span(5, 0, 1), span(1, 0, 2)), (None, None, None));
+    }
+
+    #[test]
+    fn writes_declarations() {
+        for (text, want) in [
+            ("", "x: 0;"),
+            (" a: 1 ", " a: 1; x: 0; "),
+            ("a: 1; /* b: 2; */", "a: 1; /* b: 2; */ x: 0;"),
+            ("a: 1 /* c */", "a: 1 /* c */; x: 0;"),
+            ("\n    a: 1;\n    b: 2\n  ", "\n    a: 1;\n    b: 2;\n    x: 0;\n  "),
+        ] {
+            assert_eq!(block(text).append("x: 0;"), want);
+        }
+        assert_eq!(block("a:1 /* b: 2 */").replace(4..14, "b: 2;"), "a:1 ;b: 2;");
+        assert_eq!(block("a:1 /* b: 2 */").replace(4..14, ""), "a:1 ");
+        assert_eq!(block("/* a: 1; */").declaration(&(0..11)), ("a: 1".into(), true));
+    }
+
+    #[test]
+    fn nudges_numbers() {
+        for (text, up, down) in [
+            ("width: 3px", "width: 4px", "width: 2px"),
+            ("margin:-1px 5px", "margin:0px 5px", "margin:-2px 5px"),
+            ("opacity: 1", "opacity: 1.1", "opacity: 0.9"),
+            ("top: .5em", "top: 0.6em", "top: 0.4em"),
+            ("width: 1.25rem", "width: 1.35rem", "width: 1.15rem"),
+            ("line-height: 20px", "line-height: 21px", "line-height: 19px"),
+            (
+                "border: var(--w-2) solid #123 7px",
+                "border: var(--w-2) solid #123 8px",
+                "border: var(--w-2) solid #123 6px",
+            ),
+        ] {
+            assert_eq!(nudge(text, true).as_deref(), Some(up));
+            assert_eq!(nudge(text, false).as_deref(), Some(down));
+        }
+        for text in ["color: red", "color: #1a2", "x1: a", "a:가1", "--x: --1"] {
+            assert_eq!(nudge(text, true), None, "{text}");
+        }
     }
 }

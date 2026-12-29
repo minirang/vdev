@@ -12,7 +12,7 @@ use crate::app::dom::{Fold, Row};
 use crate::app::network::{self, RequestEntry, Status};
 use crate::app::panels::{MetricRow, Rating, Resource, StorageRow};
 use crate::app::popup::Popup;
-use crate::app::styles::StyleKind;
+use crate::app::styles::{StyleKind, StyleLine};
 use crate::app::{App, Mode};
 use crate::input::keys::View;
 use crate::text::{clean, human_size, origin, readable_url};
@@ -41,6 +41,13 @@ pub fn draw(f: &mut Frame, app: &App) {
             row.spans.insert(0, "│ ".dim());
             f.render_widget(row, Rect { x: width, width: pane, ..line(y) });
         }
+    }
+    if let Some(editor) = app.editor() {
+        let (row, column) = editor.cursor;
+        f.render_widget(editor_status(app, area.width.into()), line(last));
+        let y = (row - editor.top + 1).min(usize::from(last)) as u16;
+        f.set_cursor_position(Position::new((column as u16).min(area.width - 1), y));
+        return;
     }
     if app.mode == Mode::Normal {
         f.render_widget(status(app, area.width.into()), line(last));
@@ -84,6 +91,10 @@ fn header(app: &App, width: usize) -> Line<'static> {
             let shown = (pager.scroll + app.page()).min(pager.lines.len());
             (format!("Esc로 닫기  {shown}/{}줄", pager.lines.len()), Style::new().yellow())
         }
+        (Some(Popup::Styles { cursor, .. }), _) => {
+            let place = format!("{}/{}", cursor + 1, app.styles_all.len());
+            (format!("Styles  Esc 닫기  {place}"), Style::new().yellow())
+        }
         (None, Some(target)) => (readable_url(&target.url), Style::new().cyan()),
         (None, None) => ("연결 안 됨".into(), Style::new().red()),
     };
@@ -108,9 +119,41 @@ fn status(app: &App, width: usize) -> Line<'static> {
             };
             format!("/{}  {}/{}{more}", search.query, search.current, search.total)
         }
-        (None, None) => return Line::from(spans),
+        (None, None) => {
+            if app.status.is_empty() && !app.running {
+                spans.push(fit(hint(app), width.saturating_sub(9)).dim());
+            }
+            return Line::from(spans);
+        }
     };
     split(spans, Span::raw(right), width)
+}
+
+/// 지금 쓸 수 있는 키.
+fn hint(app: &App) -> &'static str {
+    match (&app.popup, app.view) {
+        (Some(Popup::Styles { .. }), _) => {
+            "Enter 고치기  a 추가  Space 끄기  dd 삭제  Ctrl-a/x 숫자±  u 되돌리기"
+        }
+        (Some(Popup::Request { .. } | Popup::Output { .. }), _) => "j/k 이동  / 검색  yy 복사  Esc 닫기",
+        (Some(Popup::Tabs { .. }), _) => "",
+        (None, _) if app.target.is_none() => ":tabs 탭 고르기  ? 도움말",
+        (None, View::Elements) => "s 스타일  e HTML 고치기  v 전체 보기  dd 삭제  u 되돌리기  ? 도움말",
+        (None, View::Console) => "i JS 입력  Enter 전체 보기  f 필터  yy 복사  ? 도움말",
+        (None, View::Network) => "Enter 상세  f 필터  yc curl 복사  r 새로고침  ? 도움말",
+        (None, View::Sources) => "Enter 내용 보기  / 검색  yy 복사  ? 도움말",
+        (None, View::Application) => "Enter 값 보기  e 고치기  dd 삭제  ? 도움말",
+        (None, View::Performance) => "r 새로고침  ? 도움말",
+    }
+}
+
+fn editor_status(app: &App, width: usize) -> Line<'static> {
+    let mut spans = vec![Span::styled(" EDIT ", Style::new().reversed().bold()), Span::raw(" ")];
+    spans.push(match app.status.is_empty() {
+        true => "Ctrl-s 적용  Esc 취소".dim(),
+        false => Span::styled(fit(&app.status, width.saturating_sub(7)), status_style(app)),
+    });
+    Line::from(spans)
 }
 
 fn status_style(app: &App) -> Style {
@@ -122,6 +165,7 @@ fn prompt(app: &App, width: usize) -> (Line<'static>, u16) {
     let (name, sign) = match app.mode {
         Mode::Insert => (" INSERT ", " › "),
         Mode::Search => (" SEARCH ", " /"),
+        Mode::Edit => (" STYLE ", " "),
         _ => (" COMMAND ", " :"),
     };
     let start = name.width() + sign.width();
@@ -142,6 +186,10 @@ fn prompt(app: &App, width: usize) -> (Line<'static>, u16) {
 }
 
 fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    if let Some(editor) = app.editor() {
+        let rows = editor.rows.into_iter().skip(editor.top).take(height);
+        return rows.map(|r| Line::raw(clean(r))).collect();
+    }
     match &app.popup {
         Some(Popup::Tabs { targets, cursor, .. }) => {
             let top = (cursor + 1).saturating_sub(height);
@@ -159,12 +207,17 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
             };
             return pager.lines.iter().enumerate().skip(pager.scroll).take(height).map(row).collect();
         }
-        None => {}
+        Some(Popup::Styles { .. }) if app.pane_width().is_none() => return styles(app, width),
+        Some(Popup::Styles { .. }) | None => {}
     }
 
     let (cursor, offset) = (app.cursor(), app.offset());
     let width = width.saturating_sub(2);
-    let numbered = |n: usize, spans| selectable(spans, offset + n == cursor);
+    let numbered = |n: usize, spans| {
+        let line = selectable(spans, offset + n == cursor);
+        // 키가 스타일 화면으로 가는 동안에는 `>`만 남긴다.
+        if app.popup.is_none() { line } else { line.style(Style::new()) }
+    };
     let lines: Vec<_> = match app.view {
         View::Elements => {
             let rows = app.dom.rows();
@@ -273,11 +326,14 @@ fn bars(app: &App, width: usize) -> Vec<Line<'static>> {
 
 /// 선택한 요소의 스타일 패널.
 fn styles(app: &App, width: usize) -> Vec<Line<'static>> {
-    if app.styles.is_empty() {
+    let (all, cursor, width) = match app.popup {
+        Some(Popup::Styles { cursor, .. }) => (&app.styles_all, Some(cursor), width.saturating_sub(2)),
+        _ => (&app.styles, None, width),
+    };
+    if all.is_empty() {
         return vec![Line::from("스타일이 없습니다".dim())];
     }
-    let rows = app.styles.iter().skip(app.styles_scroll).take(app.page());
-    rows.map(|l| {
+    let row = |l: &StyleLine| {
         let source = fit(&l.source, width / 2);
         let text = fit(&l.text, width.saturating_sub(source.width() + 1));
         let mut spans = match l.kind {
@@ -294,6 +350,11 @@ fn styles(app: &App, width: usize) -> Vec<Line<'static>> {
         }
         spans.push(Span::raw(" "));
         split(spans, source.dim(), width)
+    };
+    let rows = all.iter().enumerate().skip(app.styles_top()).take(app.page());
+    rows.map(|(n, l)| match cursor {
+        Some(cursor) => selectable(row(l).spans, n == cursor),
+        None => row(l),
     })
     .collect()
 }
@@ -558,7 +619,11 @@ mod tests {
         assert_eq!(lines[1], "  ▾ <html class=\"a\">");
         assert_eq!(lines[3], ">     ▸ <ul class=\"a\">");
         assert_eq!(lines[4], "        <p class=\"a\">");
-        assert_eq!(lines[23], " NORMAL");
+        assert!(
+            lines[23].starts_with(" NORMAL  s 스타일") && lines[23].ends_with("? 도움말"),
+            "{}",
+            lines[23]
+        );
 
         done(&mut app, Outcome::Hits { query: "buy".into(), result: Ok(vec![4, 5]) });
         assert!(screen(&app)[23].ends_with("/buy  1/2"), "{}", screen(&app)[23]);
@@ -576,6 +641,45 @@ mod tests {
         assert!(lines[1].contains("<html") && lines[1].ends_with("│ element.style {"), "{}", lines[1]);
         assert!(lines[2].ends_with("│   color: red�;"), "{}", lines[2]);
         assert!(!screen(&open(vec![]))[1].contains('│'));
+    }
+
+    #[test]
+    fn draws_the_style_list_with_a_cursor() {
+        let rule = json!({ "styleSheetId": "i", "cssText": "color: redd;",
+            "range": { "startLine": 0, "startColumn": 0, "endLine": 0, "endColumn": 12 },
+            "cssProperties": [{ "name": "color", "value": "redd", "parsedOk": false,
+                "range": { "startLine": 0, "startColumn": 0, "endLine": 0, "endColumn": 12 } }] });
+        for width in [80, 120] {
+            let mut app = open(vec![]);
+            app.update(Msg::Resize(width, 24));
+            keys(&mut app, "s");
+            let matched = json!({ "inlineStyle": rule });
+            let node = app.dom.selected;
+            done(&mut app, Outcome::Styles { node, matched, box_model: Value::Null });
+            keys(&mut app, "j");
+            let lines = render(&app, width, 24).0;
+            assert!(lines[2].contains(">   color: redd;") && lines[2].ends_with("잘못된 값"), "{}", lines[2]);
+            assert_eq!(lines[1].contains("<html"), width == 120, "{}", lines[1]);
+            assert!(lines[23].contains("a 추가") && !lines[23].contains('…'), "{}", lines[23]);
+            keys(&mut app, "\n");
+            assert!(render(&app, width, 24).0[23].starts_with(" STYLE  color: redd"));
+        }
+    }
+
+    #[test]
+    fn draws_the_editor() {
+        let mut app = open(vec![]);
+        keys(&mut app, "e");
+        let html = format!("<p>\t한글\u{1b}</p>\n{}\n끝", "x".repeat(100));
+        done(&mut app, Outcome::Html { node: 1, result: Ok(html) });
+        let (lines, cursor) = render(&app, 80, 24);
+        assert_eq!((lines[1].as_str(), lines[2].len(), lines[3].len()), ("<p>  한글�</p>", 79, 21));
+        assert!(lines[4] == "끝" && lines[23].starts_with(" EDIT  Ctrl-s"), "{lines:?}");
+        assert_eq!(cursor, Some(Position::new(0, 1)));
+        for _ in 0..40 {
+            keys(&mut app, "\n");
+        }
+        assert_eq!(render(&app, 80, 24).1, Some(Position::new(0, 22)));
     }
 
     #[test]

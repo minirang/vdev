@@ -51,11 +51,12 @@ vdev localhost:3000    # 새 탭으로 열기. vdev 3000도 같음
 
 | 뷰별 | |
 |---|---|
-| Elements | `h` `l` 접기와 펼치기, `ys` CSS 선택자 복사, `J` `K` Styles 패널 스크롤, `s` 스타일 크게 보기 |
+| Elements | `h` `l` 접기와 펼치기, `v` 잘린 줄까지 HTML 전체 보기, `e` HTML 고치기, `dd` 요소 지우기, `u` `Ctrl-r` 되돌리기와 다시 하기, `s` 스타일 고치기, `ys` CSS 선택자 복사, `J` `K` Styles 패널 스크롤 |
+| 스타일 (`s`) | `Enter` 선언 고치기(비우면 지움), `a` 선언 추가, `Space` 켜고 끄기, `dd` 지우기, `Ctrl-a` `Ctrl-x` 숫자 올리기와 내리기, `v` 전체 보기, `u` `Ctrl-r` 되돌리기와 다시 하기 |
 | Console | `i` JS 입력(어느 탭에서나), `f` `F` 수준 필터, 입력 중 `↑` `↓` 이전 입력, `Ctrl-c` 실행 취소 |
 | Network | `f` `F` 종류 필터, `yc` curl 명령으로 복사. 지금 쓰는 셸의 따옴표 규칙을 따르므로 다른 셸(특히 `cmd`)에는 붙여넣지 마세요 |
 | Sources | `Enter` 파일 내용 보기 |
-| Application | 로컬·세션 스토리지와 쿠키. `Enter` 값 보기, `dd` 지우기 |
+| Application | 로컬·세션 스토리지와 쿠키. `Enter` 값 보기, `e` 값 고치기(쿠키 제외), `dd` 지우기 |
 | Performance | Core Web Vitals, CPU, JS 힙. 1초마다 갱신 |
 
 | 명령 | |
@@ -66,6 +67,8 @@ vdev localhost:3000    # 새 탭으로 열기. vdev 3000도 같음
 | `:tabs` | 다른 브라우저 탭에 연결. 목록에서 `/`로 검색 |
 | `:clear` | 현재 로그 지우기 |
 | `:q` | 종료 |
+
+HTML과 스토리지 값은 여러 줄 편집기에서 고칩니다. `Ctrl-s`로 적용하고 `Esc`로 취소합니다.
 
 한글 입력 상태에서도 Normal 모드의 키가 동작합니다(`ㅓ` = `j`).
 
@@ -89,6 +92,7 @@ document.title = sh`git branch --show-current`
 
 ## 알아 둘 점
 
+- 고친 HTML과 스타일은 DevTools처럼 열려 있는 페이지에만 적용됩니다. 새로고침하면 사라지고 원본 파일은 바뀌지 않습니다. 스토리지 값은 브라우저에 저장됩니다.
 - Styles 패널은 터미널 폭이 100칸 이상일 때, Network 워터폴은 110칸 이상일 때 나옵니다.
 - `:w`는 이미지 같은 바이너리 본문을 원본 그대로 저장합니다. EUC-KR처럼 UTF-8이 아닌 텍스트는 Chrome이 디코딩해서 넘기므로 UTF-8로 저장됩니다.
 - 로그와 요청은 각각 최근 5,000개만 보관합니다.
@@ -96,7 +100,7 @@ document.title = sh`git branch --show-current`
 
 ## 아직 없는 것
 
-DOM과 CSS 편집, JS 중단점, 요청 가로채기, iframe 내부 탐색, WebSocket 메시지, 설정 파일.
+CSS 선택자 편집과 새 규칙 추가, 쿠키 편집, JS 중단점, 요청 가로채기, iframe 내부 탐색, WebSocket 메시지, 설정 파일.
 
 ## 개발
 

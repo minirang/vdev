@@ -14,6 +14,7 @@ use tokio::time::timeout;
 
 use crate::app::console::{ConsoleEntry, entry_from_evaluate};
 use crate::app::dom::NodeId;
+use crate::app::edit::Edit;
 use crate::app::network::to_curl;
 use crate::app::panels::{Area, resources, storage_rows};
 use crate::app::popup::Body;
@@ -174,15 +175,35 @@ impl Runner {
                             ("DOMStorage.removeDOMStorageItem", json!({ "storageId": id, "key": item.key }))
                         }
                     };
-                    let client_ref = client.as_ref().ok_or(CdpError::Closed);
-                    let result = match client_ref {
-                        Ok(client) => client.send(method, params).await,
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = result {
+                    if let Err(error) = send(&client, method, params).await {
                         reporter.send(Outcome::Failed(format!("지우지 못했습니다: {error}")));
                     }
                     reporter.send(load_storage(&client, &origin).await);
+                });
+            }
+            Effect::SetStorage { origin, item } => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    let id = storage_id(&origin, item.area);
+                    let params = json!({ "storageId": id, "key": item.key, "value": item.value });
+                    if let Err(error) = send(&client, "DOMStorage.setDOMStorageItem", params).await {
+                        reporter.send(Outcome::Failed(format!("고치지 못했습니다: {error}")));
+                    }
+                    reporter.send(load_storage(&client, &origin).await);
+                });
+            }
+            Effect::LoadHtml(node) => {
+                self.call("DOM.getOuterHTML", json!({ "nodeId": node }), move |result| {
+                    let html = |r: Value| r["outerHTML"].as_str().unwrap_or_default().to_string();
+                    reporter
+                        .send(Outcome::Html { node, result: result.map(html).map_err(|e| e.to_string()) });
+                });
+            }
+            Effect::Edit(edit) => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    let result = apply(&client, &edit).await.map_err(|e| e.to_string());
+                    reporter.send(Outcome::Edited { edit, result });
                 });
             }
             Effect::LoadMetrics => {
@@ -414,6 +435,28 @@ async fn evaluate(
     in_page.store(true, Ordering::SeqCst);
     let response = client.send("Runtime.evaluate", params).await.map_err(|e| e.to_string())?;
     Ok(entry_from_evaluate(&response))
+}
+
+async fn send(client: &Option<Client>, method: &str, params: Value) -> Result<Value, CdpError> {
+    client.as_ref().ok_or(CdpError::Closed)?.send(method, params).await
+}
+
+/// 페이지를 고친다. 수정마다 표시를 남겨 하나씩 되돌릴 수 있게 한다.
+async fn apply(client: &Option<Client>, edit: &Edit) -> Result<(), CdpError> {
+    let (method, params) = match edit {
+        Edit::Undo => ("DOM.undo", json!({})),
+        Edit::Redo => ("DOM.redo", json!({})),
+        Edit::Remove(node) => ("DOM.removeNode", json!({ "nodeId": node })),
+        Edit::Html { node, html } => ("DOM.setOuterHTML", json!({ "nodeId": node, "outerHTML": html })),
+        Edit::Style { sheet, range, text } => (
+            "CSS.setStyleTexts",
+            json!({ "edits": [{ "styleSheetId": sheet, "range": range, "text": text }] }),
+        ),
+    };
+    if !matches!(edit, Edit::Undo | Edit::Redo) {
+        send(client, "DOM.markUndoableState", json!({})).await?;
+    }
+    send(client, method, params).await.map(|_| ())
 }
 
 /// 패널을 채우는 요청. 실패하거나 페이지가 바빠서 늦으면 빈 값으로 둔다.

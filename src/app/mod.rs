@@ -2,6 +2,7 @@
 
 pub mod console;
 pub mod dom;
+pub mod edit;
 pub mod network;
 pub mod panels;
 pub mod popup;
@@ -18,13 +19,14 @@ use serde_json::Value;
 
 use crate::cdp::browser::{Target, normalize_url};
 use crate::cdp::client::CdpEvent;
-use crate::input::keys::{Action, Keys, View};
+use crate::input::keys::{Action, Keys, View, from_hangul};
 use crate::input::line::{LineEdit, LineResult};
-use crate::text::{origin, pretty_json, readable_url};
+use crate::text::{human_size, origin, pretty_json, readable_url};
 use console::{ConsoleEntry, Level, entry_from_event};
 use dom::{DomChange, DomTree, Fold, NodeId};
+use edit::{Edit, Place, Positions, Session};
 use network::{NetworkLog, RequestEntry};
-use panels::{Metrics, Resource, StorageItem, StorageRow};
+use panels::{Area, Metrics, Resource, StorageItem, StorageRow};
 use popup::{Body, BodyState, Pager, Popup, describe, missing_body, next_hit};
 use ring::Ring;
 use styles::{StyleLine, style_lines};
@@ -43,10 +45,22 @@ const HELP: &str = "\
 
 1 Elements
   h l              접기, 펼치기
+  v                잘린 줄까지 HTML 전체 보기
+  e                HTML 고치기. Ctrl-s로 적용, Esc로 취소
+  dd               요소 지우기
+  u  Ctrl-r        고친 HTML과 스타일 되돌리기, 다시 하기
   ys               CSS 선택자 복사
-  J K              Styles 패널 스크롤 (폭 100칸 이상에서 보임)
-  s                적용된 스타일을 큰 화면으로
   /                텍스트, CSS 선택자, XPath로 검색
+  s                스타일 고치기
+  J K              Styles 패널 스크롤 (폭 100칸 이상에서 보임)
+
+스타일 화면 (s)
+  Enter            선언 고치기. 비우면 지움
+  a                커서가 있는 규칙에 선언 추가
+  Space            켜고 끄기
+  dd               선언 지우기
+  Ctrl-a  Ctrl-x   숫자 올리기, 내리기
+  v                전체 보기
 
 2 Console
   i                JS 입력 (어느 탭에서나). sh`명령`은 로컬 셸의 출력으로 바뀜
@@ -63,6 +77,7 @@ const HELP: &str = "\
 
 5 Application
   Enter            값 보기
+  e                값 고치기 (쿠키 제외). Ctrl-s로 적용
   dd               항목 지우기
 
 6 Performance      1초마다 갱신
@@ -81,6 +96,8 @@ pub enum Mode {
     Insert,
     Command,
     Search,
+    /// 스타일 선언 한 줄이나, 여러 줄 편집기.
+    Edit,
 }
 
 pub enum Msg {
@@ -134,6 +151,15 @@ pub enum Outcome {
         result: Result<Body, String>,
     },
     Exported(Result<Exported, String>),
+    /// 고치려고 받아 온 HTML.
+    Html {
+        node: NodeId,
+        result: Result<String, String>,
+    },
+    Edited {
+        edit: Edit,
+        result: Result<(), String>,
+    },
     /// `:!`로 실행한 명령의 출력.
     Piped(Result<String, String>),
     Tabs(Result<Vec<Target>, String>),
@@ -194,6 +220,12 @@ pub enum Effect {
         origin: String,
         item: StorageItem,
     },
+    SetStorage {
+        origin: String,
+        item: StorageItem,
+    },
+    LoadHtml(NodeId),
+    Edit(Edit),
     LoadMetrics,
     Reload {
         hard: bool,
@@ -242,6 +274,8 @@ pub struct App {
     /// 사용자가 실행한 JS나 로컬 명령이 돌고 있다. 한 번에 하나만 실행한다.
     pub running: bool,
     pub styles: Vec<StyleLine>,
+    /// CSS 변수를 접지 않은 전체. 스타일 화면에서 고칠 때 쓴다.
+    pub styles_all: Vec<StyleLine>,
     pub styles_scroll: usize,
     pub sources: Vec<Resource>,
     pub storage: Vec<StorageRow>,
@@ -261,7 +295,15 @@ pub struct App {
     /// 스타일을 요청한 요소. 바뀐 스타일을 다시 받으려면 비운다.
     styled: Option<NodeId>,
     styles_pending: bool,
-    styles_popup: bool,
+    /// `styles`가 보여 주는 요소.
+    styles_of: Option<NodeId>,
+    positions: Positions,
+    editing: Option<Session>,
+    replaced: Option<Place>,
+    undoable: usize,
+    redoable: usize,
+    /// 위에 덮인 화면을 닫으면 돌아갈 화면.
+    under: Option<Popup>,
     /// 스타일시트 id와 URL.
     sheets: HashMap<String, String>,
     sources_stale: bool,
@@ -299,6 +341,7 @@ impl App {
             conn: 0,
             running: false,
             styles: Vec::new(),
+            styles_all: Vec::new(),
             styles_scroll: 0,
             sources: Vec::new(),
             storage: Vec::new(),
@@ -314,7 +357,13 @@ impl App {
             highlighted: None,
             styled: None,
             styles_pending: false,
-            styles_popup: false,
+            styles_of: None,
+            positions: Positions::default(),
+            editing: None,
+            replaced: None,
+            undoable: 0,
+            redoable: 0,
+            under: None,
             sheets: HashMap::new(),
             sources_stale: true,
             panel_pending: false,
@@ -336,6 +385,7 @@ impl App {
             Msg::Key { key, burst } => self.on_key(key, burst),
             Msg::Paste(text) => {
                 self.on_paste(&text);
+                self.keep_editor_top();
                 vec![]
             }
             Msg::Resize(width, height) => {
@@ -372,23 +422,41 @@ impl App {
         self.offsets = [0; 6];
         self.following = [true; 6];
         self.searches = Default::default();
-        self.styles.clear();
+        self.forget_edits();
         self.sources.clear();
         self.storage.clear();
         self.metrics = Metrics::default();
         self.sheets.clear();
-        self.styled = None;
         self.styles_pending = false;
-        self.styles_popup = false;
         self.sources_stale = true;
         self.panel_pending = false;
         self.refreshed = None;
         self.popup = None;
+        self.under = None;
         self.target = None;
         self.highlighted = None;
         self.notice(format!("연결하는 중: {}", target.url));
         let cancel = std::mem::take(&mut self.running).then_some(Effect::Cancel);
         cancel.into_iter().chain([Effect::Attach { target, conn: self.conn }]).collect()
+    }
+
+    /// 문서가 바뀌면 노드와 스타일의 위치, 브라우저의 되돌리기 기록이 모두 사라진다.
+    fn forget_edits(&mut self) {
+        self.styles.clear();
+        self.styles_all.clear();
+        self.styles_of = None;
+        self.styled = None;
+        self.positions = Positions::default();
+        self.replaced = None;
+        (self.undoable, self.redoable) = (0, 0);
+        self.under = None;
+        if matches!(self.popup, Some(Popup::Styles { .. })) {
+            self.popup = None;
+        }
+        // 편집기에 쓴 내용은 남긴다. 선언 한 줄은 고칠 규칙이 사라졌다.
+        if self.mode == Mode::Edit && !self.in_editor() {
+            self.leave_prompt();
+        }
     }
 
     pub fn cursor(&self) -> usize {
@@ -477,14 +545,15 @@ impl App {
 
     /// Styles 패널의 폭. 좁은 화면에서는 보이지 않는다.
     pub fn pane_width(&self) -> Option<u16> {
-        let shown = self.view == View::Elements && self.popup.is_none() && self.size.0 >= 100;
+        let free = matches!(self.popup, None | Some(Popup::Styles { .. })) && !self.in_editor();
+        let shown = self.view == View::Elements && free && self.size.0 >= 100;
         shown.then_some(self.size.0 * 2 / 5)
     }
 
     pub fn search(&self) -> Option<&SearchState> {
         match &self.popup {
             Some(Popup::Request { pager, .. } | Popup::Output { pager }) => pager.search.as_ref(),
-            Some(Popup::Tabs { search, .. }) => search.as_ref(),
+            Some(Popup::Tabs { search, .. } | Popup::Styles { search, .. }) => search.as_ref(),
             None => self.searches[self.view as usize].as_ref(),
         }
     }
@@ -530,7 +599,8 @@ impl App {
 
     /// 화면에 보이는 요소의 스타일을 받아 둔다. 답이 올 때까지 다음 요청을 미뤄, 커서를 빠르게 옮겨도 밀리지 않는다.
     fn sync_styles(&mut self, effects: &mut Vec<Effect>) {
-        let shown = self.pane_width().is_some() && self.target.is_some();
+        let shown = self.pane_width().is_some() || matches!(self.popup, Some(Popup::Styles { .. }));
+        let shown = shown && self.target.is_some();
         let wanted = if shown { self.dom.element_for(self.dom.selected) } else { None };
         if let Some(node) = wanted
             && wanted != self.styled
@@ -574,13 +644,14 @@ impl App {
         }
         let effects = match self.mode {
             Mode::Normal => match self.keys.feed(key) {
-                // 붙여넣은 글자 때문에 기록이나 데이터를 잃지 않게 한다.
-                Some(Action::Quit | Action::Delete | Action::Reload | Action::HardReload) if burst => vec![],
+                Some(action) if burst && action.is_risky() => vec![],
                 Some(action) => self.act(action),
                 None => vec![],
             },
+            Mode::Edit if self.in_editor() => self.edit_text(key, burst),
             _ => self.edit(key, burst),
         };
+        self.keep_editor_top();
         self.offsets[self.view as usize] = self.offset();
         effects
     }
@@ -588,7 +659,7 @@ impl App {
     fn on_paste(&mut self, text: &str) {
         if self.mode != Mode::Normal {
             self.prompt.insert(text);
-            if text.contains(['\n', '\r']) {
+            if text.contains(['\n', '\r']) && !self.in_editor() {
                 self.warn_about_paste();
             }
         }
@@ -603,8 +674,8 @@ impl App {
         if interrupt && self.running {
             return vec![Effect::Cancel];
         }
-        let erased =
-            key.code == KeyCode::Backspace && self.prompt.text().is_empty() && self.mode != Mode::Insert;
+        let closes = matches!(self.mode, Mode::Command | Mode::Search);
+        let erased = key.code == KeyCode::Backspace && self.prompt.text().is_empty() && closes;
         if interrupt || erased {
             self.leave_prompt();
             return vec![];
@@ -627,6 +698,7 @@ impl App {
             LineResult::Submit(text) => match std::mem::replace(&mut self.mode, Mode::Normal) {
                 Mode::Command => self.run_command(text.trim()),
                 Mode::Search => self.start_search(text),
+                Mode::Edit => self.submit_declaration(&text),
                 mode => {
                     self.mode = mode;
                     self.evaluate(text)
@@ -637,6 +709,7 @@ impl App {
 
     fn enter_prompt(&mut self, mode: Mode) {
         self.mode = mode;
+        self.prompt.multiline = false;
         let text = if mode == Mode::Insert { std::mem::take(&mut self.draft) } else { String::new() };
         self.prompt.set(&text);
         self.history_at = self.history.len();
@@ -647,6 +720,7 @@ impl App {
         if self.mode == Mode::Insert {
             self.draft = text;
         }
+        self.editing = None;
         self.mode = Mode::Normal;
     }
 
@@ -737,6 +811,7 @@ impl App {
                 self.following[self.view as usize] = true;
                 self.searches[self.view as usize] = None;
                 self.popup = None;
+                self.under = None;
             }
             _ => self.error(format!("알 수 없는 명령입니다: {name}. :help로 목록을 볼 수 있습니다")),
         }
@@ -809,6 +884,19 @@ impl App {
             Action::YankCurl if self.view == View::Network => return self.yank_curl(),
             Action::YankCurl => return self.wrong_view("yc", "Network"),
             Action::Escape => self.searches[self.view as usize] = None,
+            Action::Edit => return self.edit_item(),
+            Action::Whole if self.view == View::Elements => {
+                return self.export(Destination::Popup);
+            }
+            Action::Whole => return self.open(),
+            Action::Undo | Action::Redo if self.view != View::Elements => {
+                return self.wrong_view("u와 Ctrl-r", "Elements");
+            }
+            Action::Undo => return self.history(Edit::Undo),
+            Action::Redo => return self.history(Edit::Redo),
+            Action::Add | Action::Toggle | Action::Increase | Action::Decrease => {
+                self.error("Elements에서 s를 눌러 연 스타일 화면에서 쓸 수 있습니다");
+            }
             Action::Left | Action::Right | Action::Interrupt => {}
         }
         vec![]
@@ -841,26 +929,17 @@ impl App {
         vec![Effect::Reload { hard }]
     }
 
-    fn open_styles(&mut self) -> Vec<Effect> {
-        match self.dom.element_for(self.dom.selected) {
-            _ if self.view != View::Elements => self.wrong_view("s", "Elements"),
-            Some(node) => {
-                self.styles_popup = true;
-                self.styles_pending = true;
-                vec![Effect::LoadStyles(node)]
-            }
-            None => vec![],
-        }
-    }
-
     fn scroll_styles(&mut self, delta: isize) {
         let last = self.styles.len().saturating_sub(self.page());
         self.styles_scroll = self.styles_scroll.saturating_add_signed(delta).min(last);
     }
 
     fn delete_item(&mut self) -> Vec<Effect> {
+        if self.view == View::Elements {
+            return self.remove_node();
+        }
         let Some(target) = self.target.as_ref().filter(|_| self.view == View::Application) else {
-            return self.wrong_view("dd", "Application");
+            return self.wrong_view("dd", "Elements와 Application");
         };
         match self.storage.get(self.cursor()).cloned() {
             Some(StorageRow::Item(item)) => {
@@ -876,6 +955,11 @@ impl App {
     }
 
     fn act_in_popup(&mut self, action: Action) -> Vec<Effect> {
+        if let Some(Popup::Styles { cursor, .. }) = self.popup
+            && let Some(effects) = self.act_in_styles(action, cursor)
+        {
+            return effects;
+        }
         let page = self.page();
         let half = (page / 2).max(1) as isize;
         let delta = match action {
@@ -886,11 +970,16 @@ impl App {
             Action::Top => isize::MIN,
             Action::Bottom => isize::MAX,
             Action::Quit | Action::Escape => {
-                self.popup = None;
+                self.popup = self.under.take();
+                return vec![];
+            }
+            Action::Help if matches!(self.popup, Some(Popup::Styles { .. })) => {
+                self.show_output(HELP.into());
                 return vec![];
             }
             Action::Show(_) | Action::NextView | Action::PrevView => {
                 self.popup = None;
+                self.under = None;
                 return self.act(action);
             }
             Action::Command => {
@@ -923,6 +1012,7 @@ impl App {
                 *cursor = cursor.saturating_add_signed(delta).min(targets.len() - 1);
             }
             Some(Popup::Request { pager, .. } | Popup::Output { pager }) => pager.scroll_by(delta, page),
+            Some(Popup::Styles { .. }) => self.move_in_styles(delta),
             None => {}
         }
         vec![]
@@ -974,6 +1064,7 @@ impl App {
                     self.dom.collapse(node);
                     vec![]
                 }
+                Some((_, Fold::Leaf)) => self.export(Destination::Popup),
                 _ => self.unfold(),
             },
             View::Console => match self.current_item() {
@@ -1006,6 +1097,9 @@ impl App {
     }
 
     fn show_output(&mut self, text: String) {
+        if matches!(self.popup, Some(Popup::Styles { .. })) {
+            self.under = self.popup.take();
+        }
         self.popup = Some(Popup::Output { pager: Pager::new(text, self.size.0.into()) });
     }
 
@@ -1112,8 +1206,21 @@ impl App {
                     next.map(|n| SearchState { query: query.into(), total: hits.len(), current: n + 1 });
                 next.is_some()
             }
+            Some(Popup::Styles { cursor, search, .. }) => {
+                let wanted = query.to_lowercase();
+                let matches =
+                    |l: &StyleLine| format!("{} {}", l.text, l.source).to_lowercase().contains(&wanted);
+                let lines = self.styles_all.iter().enumerate();
+                let hits: Vec<usize> = lines.filter(|(_, l)| matches(l)).map(|(n, _)| n).collect();
+                let next = next_hit(&hits, Some(*cursor), forward);
+                *cursor = next.map_or(*cursor, |n| hits[n]);
+                *search =
+                    next.map(|n| SearchState { query: query.into(), total: hits.len(), current: n + 1 });
+                next.is_some()
+            }
             None => true,
         };
+        self.keep_styles_top();
         if !found {
             self.error(format!("찾을 수 없습니다: {query}"));
         }
@@ -1167,6 +1274,9 @@ impl App {
         let nothing = || "선택한 항목이 없습니다".to_string();
         match (&self.popup, self.view) {
             (Some(Popup::Tabs { .. }), _) => Err(nothing()),
+            (Some(Popup::Styles { cursor, .. }), _) => {
+                self.style_text(*cursor).map(ExportItem::Text).ok_or_else(nothing)
+            }
             (Some(Popup::Output { pager }), _) => Ok(ExportItem::Text(pager.text.clone())),
             (Some(Popup::Request { .. }), _) | (None, View::Network) => {
                 let request = self.selected_request().ok_or_else(nothing)?;
@@ -1258,8 +1368,7 @@ impl App {
                     self.searches[View::Elements as usize] = None;
                     self.search_is_stale = true;
                     self.highlighted = None;
-                    self.styles.clear();
-                    self.styled = None;
+                    self.forget_edits();
                     return vec![Effect::LoadDocument];
                 }
                 DomChange::StaleAttributes(ids) => {
@@ -1367,13 +1476,8 @@ impl App {
             Outcome::Styles { node, matched, box_model } => {
                 self.styles_pending = false;
                 if Some(node) == self.dom.element_for(self.dom.selected) {
-                    self.styles = style_lines(&matched, &box_model, &self.sheets, true);
-                    self.styles_scroll = 0;
-                    if std::mem::take(&mut self.styles_popup) {
-                        let all = style_lines(&matched, &box_model, &self.sheets, false);
-                        let lines: Vec<_> = all.iter().map(|l| l.text.as_str()).collect();
-                        self.show_output(lines.join("\n"));
-                    }
+                    let lines = |brief| style_lines(&matched, &box_model, &self.sheets, brief);
+                    self.set_styles(node, lines(true), lines(false));
                 }
             }
             Outcome::Sources(result) => {
@@ -1437,6 +1541,8 @@ impl App {
                 self.popup = Some(Popup::Output { pager: Pager::new(text, width).numbered(width) });
             }
             Outcome::Exported(Ok(Exported::Output(text))) => self.show_output(text),
+            Outcome::Html { node, result: Ok(html) } => self.open_html(node, html),
+            Outcome::Edited { edit, result } => return self.on_edited(edit, result),
             Outcome::Piped(result) => {
                 if std::mem::take(&mut self.running) {
                     match result {
@@ -1456,6 +1562,7 @@ impl App {
             }
             Outcome::Document(Err(error))
             | Outcome::Hits { result: Err(error), .. }
+            | Outcome::Html { result: Err(error), .. }
             | Outcome::Exported(Err(error))
             | Outcome::Tabs(Err(error))
             | Outcome::Failed(error) => self.error(error),

@@ -153,6 +153,35 @@ async fn drives_a_page_from_the_keyboard() {
     assert!(!parser.screen().alternate_screen() && !parser.screen().hide_cursor());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_a_page_from_the_keyboard() {
+    let (_chrome, mut tui) = open("<style>p { color: red }</style><p>본문</p>").await;
+    tui.submit("/p");
+    tui.until("hit", |s| s.lines().any(|l| l.starts_with('>') && l.contains("<p>본문</p>")));
+    tui.keys("s");
+    tui.until("styles", |s| s.contains("color: red;"));
+    tui.keys("jjj\r");
+    tui.until("declaration", |s| s.contains(" STYLE  color: red"));
+    tui.keys("\x15color: blue\r");
+    tui.until("new color", |s| s.contains("color: blue;") && s.contains("고쳤습니다"));
+    tui.keys(" ");
+    tui.until("off", |s| s.contains("꺼짐"));
+    tui.keys("\x1b");
+    tui.until("elements", |s| s.contains("<body"));
+    tui.keys("e");
+    tui.until("editor", |s| s.contains("EDIT") && s.contains("Ctrl-s"));
+    tui.keys("<hr>\r");
+    tui.until("two rows", |s| {
+        s.lines().nth(1).is_some_and(|l| l.trim_end() == "<hr>") && s.contains("\n<p>본문</p>")
+    });
+    tui.keys("\x13");
+    tui.until("new node", |s| s.contains("<hr>") && s.contains("고쳤습니다"));
+    tui.keys("u");
+    tui.until("undo", |s| !s.contains("<hr>") && s.contains("되돌렸습니다"));
+    tui.submit(":q");
+    assert!(tui.exit().success());
+}
+
 /// 결합 문자가 많은 글은 터미널마다 폭을 다르게 계산해서 다시 그릴 때 글자가 남기 쉽다.
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_views_leaves_no_residue() {

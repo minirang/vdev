@@ -199,6 +199,18 @@ impl DomTree {
         self.nodes.get(&id)?.parent.filter(|p| *p != self.root)
     }
 
+    /// 부모와, 화면에 보이는 형제 중 몇 번째인지.
+    pub fn place(&self, id: NodeId) -> Option<(NodeId, usize)> {
+        let parent = self.nodes.get(&id)?.parent?;
+        Some((parent, self.visible_children(parent).position(|c| c == id)?))
+    }
+
+    /// `index`번째 자식. 모자라면 마지막 자식, 없으면 부모.
+    pub fn child_near(&self, parent: NodeId, index: usize) -> Option<NodeId> {
+        let children = self.visible_children(parent).take(index + 1);
+        children.last().or_else(|| (self.contains(parent) && parent != self.root).then_some(parent))
+    }
+
     /// `id`가 보이도록 조상을 모두 펼친다. 모르는 노드면 `false`.
     pub fn reveal(&mut self, id: NodeId) -> bool {
         let known = self.nodes.contains_key(&id);
