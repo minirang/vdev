@@ -39,6 +39,10 @@ pub enum Popup {
         cursor: usize,
         top: usize,
     },
+    /// 콘솔에서 JS를 실행할 곳. 줄은 `App::spots`에 있다.
+    Places {
+        cursor: usize,
+    },
     /// 요청 가로채기 규칙.
     Rules {
         cursor: usize,

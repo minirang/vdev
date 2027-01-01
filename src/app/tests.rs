@@ -95,6 +95,8 @@ fn press(app: &mut App, input: &str, burst: bool) -> Vec<Effect> {
         rest = &rest[length..];
         effects.extend(app.update(Msg::Key { key, burst }));
     }
+    // 자동 완성은 따로 확인한다.
+    effects.retain(|e| !matches!(e, Effect::Complete { .. }));
     effects
 }
 
@@ -317,7 +319,12 @@ fn opens_console_entries() {
 }
 
 fn eval(source: &str) -> Effect {
-    Effect::Eval { source: source.into(), frame: None }
+    Effect::Eval { source: source.into(), place: Place::Top }
+}
+
+fn eval_at(frame: &str, source: &str) -> Effect {
+    let place = Place::CallFrame { id: frame.into(), scopes: vec![frame.into()] };
+    Effect::Eval { source: source.into(), place }
 }
 
 fn pager(app: &App) -> &Pager {
@@ -1023,7 +1030,7 @@ fn edits_html() {
     assert_eq!(keys(&mut app, "e"), [Effect::LoadHtml(4)]);
     done(&mut app, Outcome::Html { node: 4, result: Ok("<ul>\n</ul>".into()) });
     assert!(app.mode == Mode::Edit && app.editor().is_some());
-    assert_eq!(keys(&mut app, "x<CR>"), [], "Enter adds a line");
+    assert_eq!(keys(&mut app, "ix<CR>"), [], "Enter adds a line");
     assert_eq!(app.prompt.text(), "x\n<ul>\n</ul>");
     let effects = keys(&mut app, "<C-s>");
     assert_eq!(effects, [Effect::Edit(Edit::Html { node: 4, html: "x\n<ul>\n</ul>".into() })]);
@@ -1045,10 +1052,27 @@ fn edited_html_is_not_lost_by_accident() {
     let mut app = app();
     keys(&mut app, "e");
     done(&mut app, Outcome::Html { node: 1, result: Ok("<html>".into()) });
-    keys(&mut app, "x<Esc>");
-    assert_eq!((app.mode, app.prompt.text()), (Mode::Edit, "x<html>"));
-    keys(&mut app, "y<Esc><Esc>");
+    keys(&mut app, "ix<Esc><Esc><Esc><Esc>");
+    assert_eq!((app.mode, app.prompt.text()), (Mode::Edit, "x<html>"), "Esc is a reflex");
+    assert!(app.status.contains(":q!"), "{}", app.status);
+    keys(&mut app, ":q!<CR>");
     assert_eq!(app.mode, Mode::Normal);
+    keys(&mut app, "e");
+    done(&mut app, Outcome::Html { node: 1, result: Ok("<html>".into()) });
+    keys(&mut app, "jl<Esc>");
+    assert_eq!(app.mode, Mode::Normal, "nothing to lose");
+    // 키가 몰려 와도 Vim 명령으로 읽지만, 적용하거나 닫지는 않는다.
+    keys(&mut app, "e");
+    done(&mut app, Outcome::Html { node: 1, result: Ok("<html>".into()) });
+    assert_eq!(press(&mut app, "ddZZ:w<CR>", true), []);
+    assert_eq!((app.mode, app.prompt.text()), (Mode::Edit, ""));
+    keys(&mut app, "<Esc>");
+    press(&mut app, "idd<CR>", true);
+    assert_eq!(app.prompt.text(), "dd\n");
+    app.update(Msg::Paste("x\r\ny".into()));
+    assert_eq!(app.prompt.text(), "dd\nx\ny");
+    keys(&mut app, "<Esc>");
+    keys(&mut app, ":q!<CR>");
 
     let edit = Edit::Html { node: 1, html: "typed".into() };
     done(&mut app, Outcome::Edited { edit, result: Err("no".into()) });
@@ -1101,7 +1125,7 @@ fn edits_storage_values() {
     let rows = [Area::Local, Area::Cookies].map(|area| StorageRow::Item(item(area, "1")));
     done(&mut app, Outcome::Storage(rows.to_vec()));
     let set = Effect::SetStorage { origin: "http://a".into(), item: item(Area::Local, "21") };
-    assert_eq!(keys(&mut app, "e2<C-s>"), [set]);
+    assert_eq!(keys(&mut app, "ei2<C-s>"), [set]);
 }
 
 #[test]
@@ -1169,7 +1193,7 @@ fn edits_cookies() {
         original: original.into(),
         text: text.into(),
     };
-    assert_eq!(keys(&mut app, "x<C-s>"), [set("k=1", "xk=1", old)]);
+    assert_eq!(keys(&mut app, "ix<Esc>:w<CR>"), [set("k=1", "xk=1", old)]);
     keys(&mut app, "a");
     assert_eq!(keys(&mut app, "n=2<CR>"), [set("", "n=2", Value::Null)]);
 }
@@ -1335,7 +1359,7 @@ fn a_reload_never_leaves_an_old_node_number_in_use() {
     let mut app = app();
     keys(&mut app, "e");
     done(&mut app, Outcome::Html { node: 1, result: Ok("<html>".into()) });
-    keys(&mut app, "x");
+    keys(&mut app, "ix");
     event(&mut app, "DOM.documentUpdated", json!({}));
     assert!(app.mode == Mode::Edit && app.status_is_error, "what was typed is kept");
     done(&mut app, Outcome::Document(Ok(document())));
@@ -1450,7 +1474,11 @@ fn sets_and_removes_breakpoints() {
     done(&mut app, Outcome::Breakpoint(Ok(breakpoint("d", 1))));
     app.attach(target("u"));
     let effects = done(&mut app, Outcome::Attached(target("u")));
-    assert_eq!(effects[..2], [Effect::LoadDocument, Effect::SetBreakpoint(breakpoint("d", 1))]);
+    let again = Effect::Rebind { breakpoints: vec![breakpoint("d", 1)], resume: None };
+    assert_eq!(effects[..2], [Effect::LoadDocument, again]);
+    app.notice("연결했습니다");
+    done(&mut app, Outcome::Rebound(vec![breakpoint("d", 1)]));
+    assert_eq!((app.status.as_str(), app.debugger.breakpoints.len()), ("연결했습니다", 1));
 }
 
 #[test]
@@ -1489,7 +1517,7 @@ fn a_pause_shows_the_code_and_variables() {
         "{effects:?}"
     );
     assert_eq!(app.paused_in(app.code().unwrap()), Some((2, 2)));
-    assert_eq!(keys(&mut app, "ia<CR>"), [Effect::Eval { source: "a".into(), frame: Some("outer".into()) }]);
+    assert_eq!(keys(&mut app, "ia<CR>"), [eval_at("outer", "a")]);
 }
 
 #[test]
@@ -1527,7 +1555,7 @@ fn the_console_works_while_its_own_code_is_paused() {
     assert_eq!(keys(&mut app, "q2if()<CR>"), [eval("f()")]);
     pause(&mut app, 1);
     assert_eq!((app.view, app.mode, app.running), (View::Sources, Mode::Normal, false));
-    assert_eq!(keys(&mut app, "ia<CR>"), [Effect::Eval { source: "a".into(), frame: Some("top".into()) }]);
+    assert_eq!(keys(&mut app, "ia<CR>"), [eval_at("top", "a")]);
     done(&mut app, Outcome::Evaluated(Ok(ConsoleEntry::new(Level::Output, "1"))));
     event(&mut app, "Debugger.resumed", json!({}));
     done(&mut app, Outcome::Evaluated(Ok(ConsoleEntry::new(Level::Output, "끝"))));
@@ -1570,7 +1598,7 @@ fn blocks_stops_and_edits_requests() {
     assert_eq!(keys(&mut app, "e"), []);
     assert_eq!(app.prompt.text(), "POST http://a/api?x=1\nA: 1\n\nx");
     // 첫 줄 끝에 글자를 더한다.
-    let effects = keys(&mut app, "<C-e>2<C-s>");
+    let effects = keys(&mut app, "A2<C-s>");
     let changes = intercept::Changes { url: Some("http://a/api?x=12".into()), ..Default::default() };
     assert_eq!(effects, [Effect::Answer { id: "i1".into(), verdict: Verdict::Continue(changes) }]);
 
@@ -1597,7 +1625,7 @@ fn replaces_responses() {
     let text = intercept::answer_text(entry, "{\"a\":1}");
     assert_eq!(text, "200\nX-A: 1\n\n{\n  \"a\": 1\n}");
     done(&mut app, Outcome::Answer { url: "http://a/api".into(), result: Ok(text) });
-    let effects = keys(&mut app, "<C-e><BS>4<C-s>");
+    let effects = keys(&mut app, "A<BS>4<C-s>");
     assert_eq!(effects, [Effect::SetRules(vec!["http://a/api".into()])]);
     let effects = paused_request(&mut app, "1", "http://a/api", "GET");
     let [Effect::Answer { verdict: Verdict::Answer(answer), .. }] = &effects[..] else {
@@ -1607,7 +1635,7 @@ fn replaces_responses() {
     let effects = paused_request(&mut app, "1", "http://a/api", "OPTIONS");
     assert!(matches!(&effects[..], [Effect::Answer { verdict: Verdict::Continue(_), .. }]));
     assert!(keys(&mut app, "e").is_empty() && app.prompt.text().starts_with("204"), "edits its own rule");
-    keys(&mut app, "<Esc>");
+    keys(&mut app, ":q<CR>");
 
     // 아직 응답이 없는 주소에도 답을 만들 수 있다.
     request(&mut app, "2", "http://a/new");
@@ -1635,7 +1663,7 @@ fn edits_files_through_rules() {
     let mut app = with_code(80);
     assert_eq!(keys(&mut app, "je"), []);
     assert_eq!(app.prompt.cursor(), 15, "starts where the reader was");
-    assert_eq!(keys(&mut app, "//<C-s>"), [Effect::SetRules(vec!["http://a/x.js".into()])]);
+    assert_eq!(keys(&mut app, "i//<C-s>"), [Effect::SetRules(vec!["http://a/x.js".into()])]);
     assert!(app.code().unwrap().text.contains("\n//  let") && app.status.contains('r'));
     let effects = paused_request(&mut app, "1", "http://a/x.js", "GET");
     let [Effect::Answer { verdict: Verdict::Answer(answer), .. }] = &effects[..] else {
@@ -1681,4 +1709,297 @@ fn shows_socket_messages() {
     let shown = pager(&app).lines.join("\n");
     assert!(shown.contains("↑ 안녕\n↓ 응"), "{shown}");
     assert_eq!(keys(&mut app, "yy"), export(ExportItem::Text("안녕\n응".into())));
+}
+
+// --- 자동 완성 ---
+
+/// 자동 완성까지 모든 효과를 돌려준다.
+fn type_key(app: &mut App, code: KeyCode) -> Vec<Effect> {
+    app.update(Msg::Key { key: KeyEvent::from(code), burst: false })
+}
+
+fn names(list: &[(&str, usize)]) -> Vec<Name> {
+    list.iter().map(|(name, group)| (name.to_string(), *group)).collect()
+}
+
+fn completed(app: &mut App, base: Option<String>, names: Vec<Name>) {
+    let serial = app.completer.serial;
+    done(app, Outcome::Completions { serial, base, names: Some(names) });
+}
+
+fn items(app: &App) -> Vec<&str> {
+    app.completion().map_or(vec![], |c| c.items.iter().map(String::as_str).collect())
+}
+
+#[test]
+fn completes_names() {
+    let mut app = app();
+    keys(&mut app, "i");
+    assert_eq!(
+        type_key(&mut app, KeyCode::Char('d')),
+        [Effect::Complete { serial: app.completer.serial, base: None, place: Place::Top }]
+    );
+    assert_eq!(type_key(&mut app, KeyCode::Char('o')), [], "asks only once");
+    let list = names(&[("dog", 0), ("document", 1), ("DOMRect", 1), ("x-y", 1), ("0", 1)]);
+    completed(&mut app, None, list);
+    assert_eq!(items(&app), ["document", "dog"]);
+    keys(&mut app, "mr");
+    assert_eq!(items(&app), ["DOMRect"], "case does not matter when nothing else fits");
+    keys(&mut app, "<BS><BS>");
+    keys(&mut app, "<Tab>");
+    assert_eq!((app.prompt.text(), items(&app).len()), ("document", 0));
+
+    let effects = type_key(&mut app, KeyCode::Char('.'));
+    assert_eq!(
+        effects,
+        [Effect::Complete { serial: app.completer.serial, base: Some("document".into()), place: Place::Top }]
+    );
+    let list = names(&[("body", 2), ("location", 1), ("_x", 1), ("toString", 21)]);
+    completed(&mut app, Some("document".into()), list);
+    assert_eq!(items(&app), ["location", "body"], "own names first, no noise");
+    keys(&mut app, "bo");
+    assert_eq!(items(&app), ["body"]);
+    keys(&mut app, "dy");
+    assert!(items(&app).is_empty(), "nothing left to complete");
+
+    // 직접 고르기 전에는 Enter가 실행이다.
+    keys(&mut app, "<BS>");
+    assert_eq!(items(&app), ["body"]);
+    assert_eq!(keys(&mut app, "<CR>"), [eval("document.bod")]);
+}
+
+#[test]
+fn chooses_completions_without_losing_history() {
+    let mut app = app();
+    keys(&mut app, "ia1<CR>");
+    done(&mut app, Outcome::Evaluated(Ok(ConsoleEntry::new(Level::Output, "1"))));
+    keys(&mut app, "b");
+    completed(&mut app, None, names(&[("b1", 0), ("b2", 0), ("b3", 0)]));
+    keys(&mut app, "<Down><Down><Down><Up><CR>");
+    assert_eq!(app.prompt.text(), "b2");
+    keys(&mut app, "<BS>");
+    keys(&mut app, "<Up>");
+    assert_eq!((app.prompt.text(), items(&app).len()), ("a1", 0), "Up still recalls history");
+    keys(&mut app, "<Down>");
+    assert_eq!(app.prompt.text(), "b");
+    press(&mut app, "b1", true);
+    assert!(items(&app).is_empty(), "a paste shows nothing");
+    keys(&mut app, "<Esc>");
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn completion_survives_a_loading_page() {
+    let mut app = app();
+    keys(&mut app, "ido");
+    let asks = |effects: &[Effect]| matches!(effects, [Effect::Complete { base: None, .. }]);
+    let serial = app.completer.serial;
+    assert!(asks(&done(&mut app, Outcome::Completions { serial, base: None, names: None })));
+    event(&mut app, "Runtime.executionContextsCleared", json!({}));
+    let late = Outcome::Completions { serial, base: None, names: Some(names(&[("dog", 0)])) };
+    assert!(asks(&done(&mut app, late)), "the old document's names are useless");
+    completed(&mut app, None, names(&[("done", 0)]));
+    assert_eq!(items(&app), ["done"]);
+    app.completer.forget();
+    for _ in 0..20 {
+        let serial = app.completer.serial;
+        done(&mut app, Outcome::Completions { serial, base: None, names: None });
+    }
+    let serial = app.completer.serial;
+    assert_eq!(done(&mut app, Outcome::Completions { serial, base: None, names: None }), [], "gives up");
+}
+
+#[test]
+fn never_runs_local_commands_to_complete() {
+    let mut app = app();
+    keys(&mut app, "i");
+    completed(&mut app, None, vec![]);
+    for c in "sh`ls`.a".chars() {
+        let effects = type_key(&mut app, KeyCode::Char(c));
+        let bases = effects.iter().filter(|e| matches!(e, Effect::Complete { base: Some(_), .. }));
+        assert_eq!(bases.count(), 0);
+    }
+}
+
+// --- 실행할 곳 ---
+
+fn context(app: &mut App, session: u64, id: u64, frame: Option<&str>) {
+    let data = frame.map_or(Value::Null, |f| json!({ "isDefault": true, "frameId": f }));
+    let params = json!({ "context": { "id": id, "auxData": data }, "session": session });
+    event(app, "Runtime.executionContextCreated", params);
+}
+
+#[test]
+fn runs_js_in_iframes_and_workers() {
+    let mut app = app();
+    context(&mut app, 0, 1, Some("t"));
+    keys(&mut app, "2s");
+    assert!(app.popup.is_none() && app.status_is_error, "only the page itself");
+    event(
+        &mut app,
+        "Page.frameNavigated",
+        json!({ "frame": { "id": "F", "parentId": "t", "url": "http://a/in" } }),
+    );
+    context(&mut app, 0, 2, Some("F"));
+    let info = json!({ "type": "worker", "targetId": "W", "url": "http://a/w.js", "title": "셈" });
+    event(&mut app, "Target.attached", json!({ "session": 3, "targetInfo": info }));
+    context(&mut app, 3, 1, None);
+    let shown: Vec<_> = app.spots().into_iter().map(|(_, name)| name).collect();
+    assert_eq!(shown, ["페이지", "iframe http://a/in", "워커 셈"]);
+
+    keys(&mut app, "sj<CR>");
+    assert_eq!((app.mode, app.place_name().as_deref()), (Mode::Insert, Some("iframe in")));
+    let at = |session, id| Effect::Eval { source: "x".into(), place: Place::Context { session, id } };
+    assert_eq!(keys(&mut app, "x<CR>"), [at(0, 2)]);
+    done(&mut app, Outcome::Evaluated(Ok(ConsoleEntry::new(Level::Output, "1"))));
+    // iframe이 새로고침되면 같은 iframe의 새 문서에서 실행한다.
+    event(&mut app, "Runtime.executionContextDestroyed", json!({ "executionContextId": 2 }));
+    assert_eq!(keys(&mut app, "x<CR>"), [], "never falls back silently");
+    assert!(app.status_is_error && app.prompt.text() == "x");
+    keys(&mut app, "<Esc>sjj<CR><CR>");
+    let log = json!({ "entry": { "source": "worker", "workerId": "W", "level": "info", "text": "두 번" } });
+    event(&mut app, "Log.entryAdded", log);
+    assert!(app.console.iter().all(|e| e.text != "두 번"), "the worker already said it");
+    event(&mut app, "DOM.frameGone", json!({ "frameId": "W", "session": 3 }));
+    assert_eq!(app.spots().len(), 1);
+}
+
+// --- 소스맵 ---
+
+const MAP: &str =
+    r#"{"version":3,"sources":["app.ts"],"sourcesContent":["a\nb\nc\nd"],"mappings":"AAAA;AAEA;A;AACA"}"#;
+
+/// 번들의 0, 1, 3번째 줄이 원본의 0, 2, 3번째 줄이다. 2번째 줄은 번들러가 넣었다.
+fn bundled() -> App {
+    let mut app = app();
+    let params = json!({ "scriptId": "7", "url": "http://a/x.js", "startLine": 0, "startColumn": 0, "sourceMapURL": "x.js.map" });
+    let effects = event(&mut app, "Debugger.scriptParsed", params);
+    let load = Effect::LoadMap { script: "7".into(), url: "http://a/x.js".into(), map: "x.js.map".into() };
+    assert_eq!(effects, [load]);
+    let map = SourceMap::parse(MAP, "http://a/x.js.map").map(Arc::new);
+    done(&mut app, Outcome::Map { script: "7".into(), map });
+    keys(&mut app, "4");
+    done(&mut app, Outcome::Sources(Ok(vec![js_file()])));
+    app
+}
+
+#[test]
+fn debugs_original_sources() {
+    let mut app = bundled();
+    let urls: Vec<_> = app.sources.iter().map(|r| (r.kind.as_str(), r.url.as_str())).collect();
+    assert_eq!(urls, [("Source", "http://a/app.ts"), ("Script", "http://a/x.js")]);
+    let effects = keys(&mut app, "<CR>");
+    let [Effect::LoadCode(item @ ExportItem::Original { text: Some(text), .. })] = &effects[..] else {
+        panic!("{effects:?}")
+    };
+    done(&mut app, Outcome::Code { item: item.clone(), result: Ok(text.to_string()) });
+    assert!(keys(&mut app, "e").is_empty() && app.status_is_error, "originals are read only");
+
+    // 코드가 없는 1번째 줄에 걸면 2번째 줄로 밀린다.
+    let effects = keys(&mut app, "jb");
+    let [Effect::SetBreakpoint(wanted)] = &effects[..] else { panic!("{effects:?}") };
+    let spot = debug::Spot { url: "http://a/x.js".into(), line: 1, column: 0 };
+    assert_eq!(wanted.bundled, Some(spot));
+    let set = Breakpoint { id: "b".into(), bound: true, landed: Some((1, 0)), ..wanted.clone() };
+    assert_eq!(done(&mut app, Outcome::Breakpoint(Ok(set))), [Effect::WaitForMaps(true)]);
+    assert_eq!(app.debugger.breakpoints[0].line, 2);
+
+    pause(&mut app, 1);
+    assert_eq!((app.paused_in(app.code().unwrap()), app.code().unwrap().cursor), (Some((2, 0)), 2));
+    assert!(app.badges()[0].contains("app.ts:3"), "{:?}", app.badges());
+
+    // 번들러가 넣은 줄은 지나친다.
+    let over = || Effect::Step { session: 0, step: Step::Over };
+    assert_eq!(keys(&mut app, "J"), [over()]);
+    event(&mut app, "Debugger.resumed", json!({}));
+    let frame = |line: usize| {
+        let at = json!({ "scriptId": "7", "lineNumber": line, "columnNumber": 0 });
+        let frame = json!({ "callFrameId": "c", "functionName": "f", "location": at, "scopeChain": [] });
+        json!({ "callFrames": [frame, frame], "reason": "other" })
+    };
+    assert_eq!(event(&mut app, "Debugger.paused", frame(2)), [over()]);
+    event(&mut app, "Debugger.resumed", json!({}));
+    event(&mut app, "Debugger.paused", frame(3));
+    assert_eq!(app.paused_in(app.code().unwrap()), Some((3, 0)));
+}
+
+#[test]
+fn moves_breakpoints_when_the_bundle_changes() {
+    let mut app = bundled();
+    let spot = |url: &str, line| Some(debug::Spot { url: url.into(), line, column: 0 });
+    let set =
+        Breakpoint { url: "http://a/app.ts".into(), bundled: spot("http://a/x.js", 1), ..breakpoint("b", 2) };
+    done(&mut app, Outcome::Breakpoint(Ok(set)));
+    // 새로고침했더니 파일 이름이 달라졌다. 실행하기 전에 멈춰서 소스맵을 기다린다.
+    event(&mut app, "Runtime.executionContextsCleared", json!({}));
+    let params = json!({ "scriptId": "9", "url": "http://a/y.js", "startLine": 0, "startColumn": 0, "sourceMapURL": "y.map" });
+    event(&mut app, "Debugger.scriptParsed", params);
+    let wait = json!({ "reason": "instrumentation", "data": { "scriptId": "9" }, "callFrames": [] });
+    assert_eq!(event(&mut app, "Debugger.paused", wait.clone()), []);
+    assert!(app.debugger.paused().is_none(), "nothing to show yet");
+    let map = SourceMap::parse(MAP, "http://a/y.map").map(Arc::new);
+    let effects = done(&mut app, Outcome::Map { script: "9".into(), map });
+    let [Effect::RemoveBreakpoint(old), Effect::Rebind { breakpoints, resume: Some(0) }] = &effects[..]
+    else {
+        panic!("{effects:?}")
+    };
+    assert_eq!((old.as_str(), &breakpoints[0].bundled), ("b", &spot("http://a/y.js", 1)));
+
+    // 소스맵을 받지 못해도 페이지를 세워 두지 않는다.
+    event(&mut app, "Debugger.paused", wait.clone());
+    let effects = event(
+        &mut app,
+        "Debugger.paused",
+        json!({ "reason": "instrumentation", "data": { "scriptId": "?" } }),
+    );
+    assert_eq!(effects, [Effect::Rebind { breakpoints: vec![], resume: Some(0) }]);
+}
+
+#[test]
+fn logs_and_stacks_point_at_the_original() {
+    let mut app = bundled();
+    let frame = json!({ "scriptId": "7", "url": "http://a/x.js", "lineNumber": 1, "columnNumber": 0 });
+    let text = "Error\n    at f (http://a/x.js:2:1)\n    at http://a/other.js:2:1";
+    let args = json!([{ "type": "string", "value": text }]);
+    event(
+        &mut app,
+        "Runtime.consoleAPICalled",
+        json!({ "type": "error", "args": args, "stackTrace": { "callFrames": [frame] } }),
+    );
+    let entry = app.console.iter().last().unwrap();
+    assert_eq!((entry.source.as_str(), app.log_source(entry)), ("x.js:2", "app.ts:3".into()));
+    keys(&mut app, "2<CR>");
+    assert_eq!(pager(&app).text, "Error\n    at f (http://a/app.ts:3:1)\n    at http://a/other.js:2:1");
+}
+
+// --- Vim ---
+
+#[test]
+fn moves_like_vim_in_lists() {
+    let mut app = app();
+    for n in 0..100 {
+        log(&mut app, &n.to_string());
+    }
+    keys(&mut app, "2gg");
+    let page = app.page();
+    app.update(Msg::Key { key: KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL), burst: false });
+    assert_eq!(app.cursor(), page);
+    keys(&mut app, ":50<CR>");
+    assert_eq!(app.cursor(), 49);
+    keys(&mut app, "zt");
+    assert_eq!(app.offset(), 49);
+    keys(&mut app, "zz");
+    assert_eq!(app.offset(), 49 - page / 2);
+    keys(&mut app, "gt");
+    assert_eq!(app.view, View::Network);
+    keys(&mut app, "gT");
+    assert_eq!(app.view, View::Console);
+    // `:`와 `/`도 이전 입력을 기억한다.
+    keys(&mut app, "/9<CR>:<Up>");
+    assert_eq!(app.prompt.text(), "50");
+    let escape = KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL);
+    app.update(Msg::Key { key: escape, burst: false });
+    assert_eq!(app.mode, Mode::Normal);
+    keys(&mut app, "/<Up>");
+    assert_eq!(app.prompt.text(), "9");
 }

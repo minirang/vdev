@@ -125,6 +125,17 @@ impl Session {
         }
     }
 
+    /// 잠시 동안 오는 메시지를 모두 처리한다.
+    async fn idle(&mut self, millis: u64) {
+        let end = tokio::time::Instant::now() + Duration::from_millis(millis);
+        while let Ok(Some(msg)) = tokio::time::timeout_at(end, self.messages.recv()).await {
+            self.update(msg);
+            if tokio::time::Instant::now() > end {
+                break;
+            }
+        }
+    }
+
     /// 콘솔에 입력하고 결과 텍스트를 돌려준다. 오류면 `Err`.
     async fn js(&mut self, source: &str) -> Result<String, String> {
         self.keys("<Esc>2i");
@@ -682,9 +693,9 @@ async fn edits_html_in_the_page() {
     };
     let selected = |s: &Session| s.app.dom.rows()[s.app.cursor()].label.clone();
     let (h2, rest) = ("<h2 id=\"n\">new</h2>", "<i>y</i><b>z</b>");
-    edit(&mut s, "<p>a</p>", &format!("<C-e><C-u>{h2}<C-s>")).await;
+    edit(&mut s, "<p>a</p>", &format!("i<C-e><C-u>{h2}<C-s>")).await;
     assert_eq!(selected(&s), h2, "the new node takes the place of the old one");
-    edit(&mut s, "<b>z</b>", "<i>y</i><C-s>").await;
+    edit(&mut s, "<b>z</b>", "i<i>y</i><Esc>:w<CR>").await;
     assert_eq!(selected(&s), "<b>z</b>", "the page keeps nodes that did not change");
     s.js_until(body, &format!("{h2}<ul><li>1</li></ul>{rest}")).await;
 
@@ -714,7 +725,7 @@ async fn edits_storage_in_the_page() {
     s.until("storage", |app| find(app).is_some()).await;
     let at = find(&s.app).unwrap();
     s.keys(&"j".repeat(at));
-    s.keys("e한글<CR><C-s>");
+    s.keys("ei한글<CR><C-s>");
     s.js_until("localStorage.k", "한글\nold").await;
 }
 
@@ -734,7 +745,7 @@ async fn edits_cookies_in_the_page() {
     s.until("editor", |app| app.mode == Mode::Edit).await;
     let text = s.app.prompt.text().to_string();
     assert!(text.starts_with("k=old\nPath=/\nMax-Age=") && text.ends_with("\nSameSite=Lax"), "{text}");
-    s.keys("<C-e><C-u>name=a=b c<C-s>");
+    s.keys("ccname=a=b c<C-s>");
     s.until("renamed", |app| find(app, "name").is_some()).await;
     s.js_until("document.cookie", "name=a=b c").await;
 
@@ -1083,7 +1094,7 @@ async fn edited_files_survive_a_reload() {
     let html = "<link rel=stylesheet href=/a.css><p>x</p><script src=/app.js></script>";
     let (mut s, _) = Session::serve(html, routes).await;
     open_script(&mut s).await;
-    s.keys("e<C-u><C-e>");
+    s.keys("ei");
     for _ in 0.."window.name2 = 'old';".len() {
         s.update(Msg::Key { key: KeyEvent::from(KeyCode::Delete), burst: false });
     }
@@ -1095,7 +1106,7 @@ async fn edited_files_survive_a_reload() {
     s.until("list", |app| app.sources.iter().any(|r| r.url.ends_with("/a.css"))).await;
     s.keys("/a.css<CR>e");
     s.until("editor", |app| app.in_editor()).await;
-    s.keys("p { margin: 7px } <C-s>");
+    s.keys("ip { margin: 7px } <C-s>");
     s.js_until("getComputedStyle(document.querySelector('p')).margin", "7px").await;
     s.keys("r");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1124,7 +1135,7 @@ async fn intercepts_requests() {
     s.keys("3Ge");
     s.until("answer", |app| app.in_editor()).await;
     assert!(s.app.prompt.text().starts_with("200\n") && s.app.prompt.text().ends_with("\"v\": 1\n}"));
-    s.keys("<C-e><C-u>418<C-s>");
+    s.keys("cc418<Esc>ZZ");
     s.js_until(
         "await fetch('/api').then(r => r.status + (r.headers.get('content-type') || ''))",
         "418application/json",
@@ -1140,7 +1151,7 @@ async fn intercepts_requests() {
     s.until("held", |app| !app.intercept.held.is_empty()).await;
     s.keys("3Ge");
     assert!(s.app.in_editor(), "{}", s.app.status);
-    s.keys("<C-e><C-u>");
+    s.keys("cc");
     let (_, port) = s.app.target.as_ref().unwrap().url.trim_end_matches('/').rsplit_once(':').unwrap();
     let line = format!("GET http://127.0.0.1:{port}/other<C-s>");
     s.keys(&line);
@@ -1213,10 +1224,213 @@ async fn breaks_inside_minified_lines_and_edited_pages() {
 
     s.keys("q4gge");
     s.until("editor", |app| app.in_editor()).await;
-    s.keys("<h2>new</h2><C-s>r");
+    s.keys("i<h2>new</h2><C-s>r");
     s.js_until(
         "document.querySelector('h2')?.textContent + document.querySelector('h1')?.textContent",
         "newold",
     )
     .await;
+}
+
+#[tokio::test]
+async fn debugs_and_runs_js_in_workers() {
+    let worker = "console.log('워커에서');\nself.twice = n => {\n  const r = n * 2;\n  return r;\n};\n\
+        onmessage = e => postMessage(twice(e.data));\nfetch('/data');";
+    let routes: Vec<Route> = vec![
+        ("/w.js", "text/javascript; charset=utf-8", worker.into()),
+        ("/data", "application/json", "{\"n\":1}".into()),
+    ];
+    let html = "<script>w = new Worker('/w.js', { name: '셈' }); w.onmessage = e => got = e.data</script>";
+    let (mut s, _) = Session::serve(html, routes).await;
+    s.until("worker log", |app| app.console.iter().any(|e| e.text == "워커에서")).await;
+    s.until("worker request", |app| finished(app, "/data")).await;
+    assert_eq!(s.app.console.iter().filter(|e| e.text == "워커에서").count(), 1);
+
+    // 콘솔을 워커로 옮긴다.
+    s.keys("<Esc>2sj<CR>");
+    assert!(s.app.place_name().is_some_and(|p| p.contains("셈")), "{:?}", s.app.spots());
+    s.keys("twice(21) + typeof document<CR>");
+    s.until("worker value", |app| app.console.iter().any(|e| e.text == "42undefined")).await;
+    s.keys("<Esc>2sgg<CR>");
+    assert_eq!(s.js("typeof document").await.unwrap(), "object");
+
+    // 워커가 보낸 요청도 가로챈다.
+    s.keys("3/data<CR>x");
+    s.idle(200).await;
+    s.keys("2sj<CR>await fetch('/data').then(() => 'ok', () => '막힘')<CR>");
+    s.until("blocked", |app| app.console.iter().any(|e| e.text == "막힘" || e.text == "ok")).await;
+    assert!(s.app.console.iter().any(|e| e.text == "막힘"));
+    s.keys("<Esc>3x2sgg<CR><Esc>");
+
+    s.keys("4");
+    s.until("worker file", |app| app.sources.iter().any(|r| r.url.ends_with("/w.js"))).await;
+    s.keys("/w.js<CR><CR>");
+    s.until("code", |app| app.code().is_some()).await;
+    s.keys("jjb");
+    s.until("breakpoint", |app| app.debugger.breakpoints.len() == 1).await;
+    s.js("w.postMessage(4)").await.unwrap();
+    s.until("pause", |app| stopped(app) == Some(3) && variable(app, "n").as_deref() == Some("4")).await;
+    s.keys("J");
+    s.until("step", |app| stopped(app) == Some(4)).await;
+    s.keys("ir * 100<CR><Esc>");
+    s.until("value in the worker", |app| app.console.iter().any(|e| e.text == "800")).await;
+    s.keys("4c");
+    s.js_until("window.got", "8").await;
+    // 새로고침하면 워커도 새로 뜨지만 중단점은 남는다.
+    s.keys("4r");
+    s.js_until("document.readyState + typeof window.got", "completeundefined").await;
+    s.js("setTimeout(() => w.terminate(), 3000); w.postMessage(5)").await.unwrap();
+    s.until("pause again", |app| variable(app, "n").as_deref() == Some("5")).await;
+    s.until("gone", |app| app.debugger.paused().is_none() && app.spots().len() == 1).await;
+}
+
+#[tokio::test]
+async fn runs_js_inside_iframes() {
+    let inner = "<script>var where = 'inner ' + location.hostname</script>";
+    let html = "<iframe src=/inner></iframe><iframe id=out></iframe>
+        <script>var where = 'top'; out.src = 'http://localhost:' + location.port + '/inner'</script>";
+    let routes: Vec<Route> = vec![("/inner", "text/html", inner.into())];
+    let (mut s, _) = Session::serve(html, routes).await;
+    let both = |app: &App| app.spots().iter().filter(|(_, name)| name.contains("/inner")).count() == 2;
+    s.until("iframes", both).await;
+    for host in ["127.0.0.1", "localhost"] {
+        let at = s.app.spots().iter().position(|(_, name)| name.contains(host)).unwrap();
+        s.keys("<Esc>2sgg");
+        s.keys(&"j".repeat(at));
+        s.keys("<CR>where<CR>");
+        let want = format!("inner {host}");
+        s.until(&want, |app| app.console.iter().any(|e| e.text == want)).await;
+    }
+    // 고른 iframe을 새로고침해도 그 iframe에 머문다.
+    s.keys("location.reload(); 0<CR>");
+    s.until("reload", |app| !app.running).await;
+    s.js_until("where", "inner localhost").await;
+    s.keys("<Esc>2sgg<CR>");
+    assert_eq!(s.js("where").await.unwrap(), "top");
+    s.js("out.remove()").await.unwrap();
+    s.idle(700).await;
+    let logs: Vec<_> = s.app.console.iter().rev().take(4).map(|e| e.text.clone()).collect();
+    assert_eq!(s.app.spots().len(), 2, "{:?} {logs:?}", s.app.spots());
+}
+
+#[tokio::test]
+async fn completes_from_the_page_without_side_effects() {
+    let html = "<script>var counted = 0;
+        var thing = { alpha: 1, beta: { deep: 'x' }, get trap() { counted++; return {} }, run() { counted++; return {} } };
+        const lexical = 1;
+        function stop(local) { const inside = { found: 1 }; debugger; }</script>";
+    let mut s = Session::open(html).await;
+    let items = |app: &App| app.completion().map_or(vec![], |c| c.items.clone());
+    s.keys("<Esc>2i");
+    for (typed, want) in [
+        ("lexi", "lexical"),
+        ("thi", "thing"),
+        ("thing.", "alpha"),
+        ("thing.beta.de", "deep"),
+        ("thing.beta.deep.toUpp", "toUpperCase"),
+        ("document.bod", "body"),
+        ("document.body.childr", "children"),
+        ("[1,2].filt", "filter"),
+        ("x = 1 + docu", "document"),
+    ] {
+        s.keys("<C-u>");
+        s.keys(typed);
+        s.until(typed, |app| items(app).first().is_some_and(|i| i == want)).await;
+    }
+    // 부작용이 있는 식은 미리 실행하지 않는다.
+    for typed in ["thing.trap.", "thing.run().", "nope.", "thing.beta.none."] {
+        s.keys("<C-u>");
+        s.keys(typed);
+        s.idle(150).await;
+        assert!(items(&s.app).is_empty(), "{typed} {:?}", items(&s.app));
+    }
+    s.keys("<C-u>");
+    assert_eq!(s.js("counted").await.unwrap(), "0");
+
+    // 멈춘 자리의 변수도 완성한다.
+    s.keys("2istop(1)<CR>");
+    s.until("pause", |app| app.debugger.paused().is_some()).await;
+    s.keys("ilo");
+    s.until("local", |app| items(app).contains(&"local".into())).await;
+    s.keys("<C-u>inside.");
+    s.until("inside", |app| items(app).first().is_some_and(|i| i == "found")).await;
+    s.keys("<C-u><Esc>4c");
+    s.until("running", |app| app.debugger.paused().is_none()).await;
+}
+
+const ORIGINAL: &str = "type Item = { n: number };
+function total(items: Item[]) {
+  let sum = 0;
+  for (const item of items) sum += item.n;
+  return sum;
+}";
+
+/// 첫 줄과 마지막 줄은 번들러가 넣은 것이고, 나머지는 원본의 둘째 줄부터와 한 줄씩 맞는다.
+fn bundle(first: &str, map: &str) -> String {
+    format!(
+        "{first}\nfunction total(items) {{\n  let sum = 0;\n  for (const item of items) sum += item.n;\n  \
+         return sum;\n}}\nwindow.total = total;\n//# sourceMappingURL={map}"
+    )
+}
+
+fn source_map(content: bool) -> String {
+    let text = if content { format!("{ORIGINAL:?}") } else { "null".into() };
+    format!(
+        r#"{{"version":3,"sources":["../src/total.ts"],"sourcesContent":[{text}],"mappings":";AACA;AACA;AACA;AACA;AACA;A"}}"#
+    )
+}
+
+#[tokio::test]
+async fn debugs_through_source_maps() {
+    use base64::prelude::{BASE64_STANDARD, Engine};
+    for inline in [false, true] {
+        let data = format!("data:application/json;base64,{}", BASE64_STANDARD.encode(source_map(true)));
+        let routes: Vec<Route> = vec![
+            (
+                "/js/app.js",
+                "text/javascript",
+                bundle("// 번들", if inline { &data } else { "app.js.map" }).into(),
+            ),
+            ("/js/app.js.map", "application/json", source_map(false).into()),
+            ("/src/total.ts", "text/plain; charset=utf-8", ORIGINAL.into()),
+        ];
+        // 불러오자마자 실행하므로, 새로고침한 뒤에는 소스맵을 기다려 줘야 멈출 수 있다.
+        let html = "<script src=/js/app.js></script><script>first = total([{ n: 1 }])</script>";
+        let (mut s, _) = Session::serve(html, routes).await;
+        s.keys("4");
+        // 목록은 1초마다 새로 고친다.
+        for _ in 0..40 {
+            s.idle(200).await;
+            s.update(Msg::Tick);
+            if s.app.sources.iter().any(|r| r.kind == "Source") {
+                break;
+            }
+        }
+        s.until("original", |app| app.sources.iter().any(|r| r.url.ends_with("/src/total.ts"))).await;
+        s.keys("/total.ts<CR><CR>");
+        s.until("code", |app| app.code().is_some_and(|c| c.text == ORIGINAL)).await;
+        s.keys("jjb");
+        s.until("breakpoint", |app| app.debugger.breakpoints.len() == 1).await;
+        assert!(s.app.debugger.breakpoints[0].bound && s.app.debugger.breakpoints[0].line == 2);
+        s.keys("2itotal([{ n: 3 }, { n: 4 }])<CR>");
+        s.until("pause", |app| stopped(app) == Some(3)).await;
+        assert!(s.app.badges()[0].contains("total.ts:3"), "{:?}", s.app.badges());
+        s.keys("J");
+        s.until("step", |app| stopped(app) == Some(4)).await;
+        s.keys("J");
+        s.until("the loop ends", |app| stopped(app) == Some(5)).await;
+        s.keys("c");
+        s.until("value", |app| app.console.iter().any(|e| e.text == "7")).await;
+
+        s.keys("4r");
+        s.until("pause while loading", |app| stopped(app) == Some(3) && variable(app, "items").is_some())
+            .await;
+        s.keys("b");
+        s.keys("c");
+        s.js_until("document.readyState + window.first", "complete1").await;
+        assert!(s.app.debugger.breakpoints.is_empty());
+        assert_eq!(s.js("total([{ n: 5 }])").await.unwrap(), "5");
+        let error = s.js("total(null)").await.unwrap_err();
+        assert!(s.app.debugger.map_stack(&error).contains("/src/total.ts:4:"), "{error}");
+    }
 }

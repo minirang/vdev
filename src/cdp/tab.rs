@@ -1,11 +1,13 @@
-//! 탭과, 다른 프로세스에서 도는 그 탭의 iframe들을 하나처럼 다룬다.
-//! iframe에서 온 id에는 세션 번호를 붙이고, 명령을 보낼 때 그 번호를 보고 받을 세션을 고른다.
+//! 탭과, 다른 프로세스에서 도는 그 탭의 iframe, 그리고 워커를 하나처럼 다룬다.
+//! 그들에게서 온 id에는 세션 번호를 붙이고, 명령을 보낼 때 그 번호를 보고 받을 세션을 고른다.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::Duration;
 
 use futures_util::future::join_all;
 use serde_json::{Value, json};
+use tokio::time::timeout;
 
 use super::browser::Browser;
 use super::client::{CdpError, CdpEvent, Client};
@@ -15,6 +17,8 @@ pub type FrameNo = u64;
 
 pub const DOMAINS: [&str; 9] =
     ["DOM", "Overlay", "Runtime", "Log", "Network", "Page", "CSS", "Performance", "Debugger"];
+
+const WORKER_DOMAINS: [&str; 4] = ["Runtime", "Log", "Network", "Debugger"];
 
 const SHIFT: u32 = 32;
 
@@ -110,6 +114,7 @@ struct Frame {
     client: Client,
     /// 부모 문서의 `<iframe>`이 가리키는 id.
     id: String,
+    worker: bool,
 }
 
 #[derive(Default)]
@@ -156,7 +161,7 @@ impl Tab {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 다른 프로세스에서 도는 iframe에도 연결한다. 첫 요청과 로그를 놓치지 않게 준비될 때까지 세워 둔다.
+    /// 다른 프로세스에서 도는 iframe과 워커에도 연결한다. 첫 요청과 로그를 놓치지 않게 준비될 때까지 세워 둔다.
     pub fn watch_frames(&self) {
         watch(&self.0.main);
     }
@@ -196,6 +201,7 @@ impl Tab {
         let mut state = self.state();
         state.last += 1;
         let frame = state.last;
+        let worker = params["targetInfo"]["type"] != "iframe";
         let (events, closed) = (Arc::downgrade(&self.0), Arc::downgrade(&self.0));
         let client = self.0.main.adopt(
             &session,
@@ -210,17 +216,21 @@ impl Tab {
                 }
             },
         );
-        state.frames.insert(frame, Frame { client: client.clone(), id });
+        state.frames.insert(frame, Frame { client: client.clone(), id, worker });
         let kept: Vec<_> = state.kept.values().cloned().collect();
         drop(state);
-        for domain in DOMAINS {
+        let attached = json!({ "targetInfo": params["targetInfo"], "session": frame });
+        (self.0.sink)(CdpEvent { method: "Target.attached".into(), params: attached });
+        for domain in if worker { &WORKER_DOMAINS[..] } else { &DOMAINS[..] } {
             client.call(&format!("{domain}.enable"), json!({}), |_| {});
         }
         for (method, params) in kept {
             client.call(&method, params, |_| {});
         }
         watch(&client);
-        self.load_document(frame);
+        if !worker {
+            self.load_document(frame);
+        }
         client.call("Runtime.runIfWaitingForDebugger", json!({}), |_| {});
     }
 
@@ -255,7 +265,14 @@ impl Tab {
         (self.0.sink)(CdpEvent { method: "DOM.frameGone".into(), params });
     }
 
-    /// 탭과 iframe의 세션 번호.
+    /// 문서가 있는 세션. 탭과 iframe.
+    pub fn documents(&self) -> Vec<FrameNo> {
+        let state = self.state();
+        let frames = state.frames.iter().filter(|(_, f)| !f.worker).map(|(n, _)| *n);
+        std::iter::once(0).chain(frames).collect()
+    }
+
+    /// 탭과 iframe, 워커의 세션 번호.
     pub fn frames(&self) -> Vec<FrameNo> {
         std::iter::once(0).chain(self.state().frames.keys().copied()).collect()
     }
@@ -317,9 +334,17 @@ impl Tab {
         response.await.unwrap_or(Err(CdpError::Closed))
     }
 
-    /// 탭과 모든 iframe에 보낸다. 첫 번째는 탭의 응답이다.
+    /// 탭과 모든 iframe, 워커에 보낸다. 첫 번째는 탭의 응답이다. 바쁜 워커는 오래 기다리지 않는다.
     pub async fn send_all(&self, method: &str, params: Value) -> Vec<Result<Value, CdpError>> {
-        join_all(self.frames().into_iter().map(|f| self.send_in(f, method, params.clone()))).await
+        let send = async |frame| match frame {
+            0 => self.send_in(0, method, params.clone()).await,
+            _ => {
+                let reply =
+                    timeout(Duration::from_secs(1), self.send_in(frame, method, params.clone())).await;
+                reply.unwrap_or(Err(CdpError::Closed))
+            }
+        };
+        join_all(self.frames().into_iter().map(send)).await
     }
 
     /// 응답이 필요 없는 명령을 탭과 모든 iframe에 보낸다.
@@ -353,7 +378,7 @@ impl Tab {
 
 fn watch(client: &Client) {
     let params = json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
-        "filter": [{ "type": "iframe" }] });
+        "filter": [{ "type": "iframe" }, { "type": "worker" }, { "type": "service_worker" }] });
     client.call("Target.setAutoAttach", params, |_| {});
 }
 

@@ -85,6 +85,16 @@ impl LineEdit {
         LineResult::Editing
     }
 
+    /// `start`부터 커서까지를 `text`로 바꾼다.
+    pub fn complete(&mut self, start: usize, text: &str) {
+        self.replace(start..self.cursor, text);
+    }
+
+    pub(super) fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.text.replace_range(range.clone(), text);
+        self.cursor = range.start + text.len();
+    }
+
     pub fn move_to(&mut self, at: usize) {
         self.cursor = self.text.floor_char_boundary(at);
     }

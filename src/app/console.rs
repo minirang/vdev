@@ -18,6 +18,13 @@ pub struct ConsoleEntry {
     /// 복사할 때 전체 JSON을 가져올 객체. JSON이나 HTML로 바꿀 수 있는 객체가 정확히 하나일 때만 있다.
     pub object_id: Option<String>,
     pub source: String,
+    /// 스크립트의 id, 줄, 열. 소스맵이 있으면 원본의 자리를 보여 준다.
+    pub at: Option<(String, usize, usize)>,
+}
+
+fn script_place(at: &Value) -> Option<(String, usize, usize)> {
+    let number = |key: &str| at[key].as_u64().map(|n| n as usize);
+    Some((at["scriptId"].as_str()?.into(), number("lineNumber")?, number("columnNumber")?))
 }
 
 /// Console 탭의 수준 필터. 첫 번째는 전체다.
@@ -34,7 +41,7 @@ impl ConsoleEntry {
     }
 
     pub fn new(level: Level, text: impl Into<String>) -> ConsoleEntry {
-        ConsoleEntry { level, text: text.into(), object_id: None, source: String::new() }
+        ConsoleEntry { level, text: text.into(), object_id: None, source: String::new(), at: None }
     }
 }
 
@@ -59,8 +66,9 @@ pub fn entry_from_event(method: &str, params: &Value) -> Option<ConsoleEntry> {
                 "error" => Level::Error,
                 _ => Level::Log,
             };
-            let source = location(&params["stackTrace"]["callFrames"][0]);
-            Some(ConsoleEntry { level, text, object_id: only_object(&args), source })
+            let frame = &params["stackTrace"]["callFrames"][0];
+            let (source, at) = (location(frame), script_place(frame));
+            Some(ConsoleEntry { level, text, object_id: only_object(&args), source, at })
         }
         "Runtime.exceptionThrown" => Some(entry_from_exception(&params["exceptionDetails"])),
         "Log.entryAdded" => {
@@ -71,8 +79,8 @@ pub fn entry_from_event(method: &str, params: &Value) -> Option<ConsoleEntry> {
                 "verbose" => Level::Debug,
                 _ => Level::Info,
             };
-            let text = entry["text"].as_str()?.into();
-            Some(ConsoleEntry { level, text, object_id: None, source: location(entry) })
+            let text = entry["text"].as_str()?;
+            Some(ConsoleEntry { source: location(entry), ..ConsoleEntry::new(level, text) })
         }
         _ => None,
     }
@@ -95,7 +103,8 @@ fn entry_from_exception(details: &Value) -> ConsoleEntry {
     if details["exception"].is_object() {
         text = format!("{text} {}", format_value(&details["exception"]));
     }
-    ConsoleEntry { source: location(details), ..ConsoleEntry::new(Level::Error, text) }
+    let at = script_place(details);
+    ConsoleEntry { source: location(details), at, ..ConsoleEntry::new(Level::Error, text) }
 }
 
 fn only_object(args: &[&Value]) -> Option<String> {

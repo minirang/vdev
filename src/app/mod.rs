@@ -1,6 +1,7 @@
 //! 화면 상태와 갱신 규칙. I/O는 하지 않고 할 일을 `Effect`로 돌려준다.
 
 pub mod code;
+pub mod complete;
 pub mod console;
 pub mod debug;
 pub mod dom;
@@ -10,14 +11,17 @@ pub mod intercept;
 mod live;
 pub mod network;
 pub mod panels;
+pub mod places;
 pub mod popup;
 pub mod ring;
+pub mod sourcemap;
 pub mod styles;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
@@ -28,25 +32,29 @@ use crate::cdp::tab::{FrameNo, split_tag};
 use crate::input::keys::{Action, Keys, View, from_hangul};
 use crate::input::line::{LineEdit, LineResult};
 use crate::text::{human_size, origin, pretty_json, readable_url};
+use complete::{Completer, Name};
 use console::{ConsoleEntry, Level, entry_from_event};
 use debug::{Breakpoint, Debugger, Property, Step};
 use dom::{DomChange, DomTree, Fold, NodeId};
-use edit::{Edit, Place, Positions, Session};
+use edit::{Edit, Place as NodePlace, Positions, Session};
 use emulate::{Device, Speed};
 use intercept::{Interceptor, Reply, Verdict};
 use live::{Live, Viewing};
 use network::{NetworkLog, RequestEntry};
 use panels::{Area, Metrics, Resource, StorageItem, StorageRow};
+use places::{Place, Places};
 use popup::{Body, BodyState, Pager, Popup, describe, missing_body, next_hit};
 use ring::Ring;
+use sourcemap::SourceMap;
 use styles::{StyleLine, style_lines};
 
 const BUSY: &str = "이전 입력을 실행하는 중입니다. Ctrl-c로 취소할 수 있습니다";
 
 const HELP: &str = "\
 어디서나
-  1 ~ 6, Tab       탭 전환. Shift-Tab은 반대로
-  j k, gg G        이동. Ctrl-d Ctrl-u는 반 페이지
+  1 ~ 6, Tab, gt   탭 전환. Shift-Tab, gT는 반대로
+  j k, gg G        이동. Ctrl-d Ctrl-u는 반 페이지, Ctrl-f Ctrl-b는 한 페이지
+  zz zt zb, :120   커서를 화면 가운데, 위, 아래로. 120번째 줄로 이동
   /  n N           검색, 다음, 이전. 상세 화면 안에서도 동작
   Enter            펼치기, 로그 전체 보기, 요청 상세
   yy               복사 (HTML, 로그나 객체의 JSON, 응답 본문)
@@ -56,7 +64,7 @@ const HELP: &str = "\
 1 Elements
   h l              접기, 펼치기
   v                잘린 줄까지 HTML 전체 보기
-  e                HTML 고치기. Ctrl-s로 적용, Esc로 취소
+  e                HTML 고치기
   dd               요소 지우기
   u  Ctrl-r        고친 HTML과 스타일 되돌리기, 다시 하기
   ys               CSS 선택자 복사
@@ -75,9 +83,12 @@ const HELP: &str = "\
 
 2 Console
   i                JS 입력 (어느 탭에서나). sh`명령`은 로컬 셸의 출력으로 바뀜
-  위아래 화살표    이전 입력
+  위아래 화살표    이전 입력. :와 /에서도
   Ctrl-c           실행 취소
   f F              수준 필터
+
+  s                JS를 실행할 곳 고르기. 페이지, iframe, 워커
+  Tab              입력 중에 뜬 목록에서 완성. 아래 화살표나 Ctrl-n으로 고르기
 
 3 Network
   f F              종류 필터
@@ -90,7 +101,7 @@ const HELP: &str = "\
 
 4 Sources
   Enter            파일 열기
-  e                파일 고치기. Ctrl-s로 저장하고 r로 새로고침하면 적용
+  e                파일 고치기. r로 새로고침하면 적용
   dd               목록에서, 고친 파일을 원래대로
   b                연 파일에서 중단점 걸기와 지우기
   B                조건 중단점. 예: count > 3
@@ -105,11 +116,19 @@ const HELP: &str = "\
 
 5 Application
   Enter            값 보기
-  e                값 고치기. 쿠키는 이름과 속성까지. Ctrl-s로 적용
+  e                값 고치기. 쿠키는 이름과 속성까지
   a                항목 추가
   dd               항목 지우기
 
 6 Performance      1초마다 갱신
+
+편집기 (e)         Vim처럼 노멀 모드에서 시작
+  i a o A I O      입력 모드. Esc로 나옴
+  w b e f t 0 $ %  이동. gg G { }, 숫자를 앞에 붙일 수 있음
+  d c y x p . u    지우기, 바꾸기, 복사. ciw, di(, ct, 같은 것도 됨
+  /  n N           검색
+  :w, ZZ, Ctrl-s   적용하고 닫기
+  :q, :q!          닫기, 고친 내용 버리고 닫기
 
 명령
   :goto 주소       페이지 이동
@@ -217,6 +236,13 @@ pub enum Outcome {
         result: Result<String, String>,
     },
     Breakpoint(Result<Breakpoint, String>),
+    /// 조용히 다시 건 중단점.
+    Rebound(Vec<Breakpoint>),
+    /// 받지 못했거나 읽을 수 없으면 `None`.
+    Map {
+        script: String,
+        map: Option<Arc<SourceMap>>,
+    },
     Properties {
         object: String,
         path: String,
@@ -226,6 +252,12 @@ pub enum Outcome {
     Answer {
         url: String,
         result: Result<String, String>,
+    },
+    Completions {
+        serial: u64,
+        base: Option<String>,
+        /// 페이지를 불러오는 중이라 받지 못했으면 `None`.
+        names: Option<Vec<Name>>,
     },
     Failed(String),
     /// 알릴 내용만 있는 성공.
@@ -258,6 +290,11 @@ pub enum ExportItem {
         request: Option<String>,
         /// Sources에서 고친 내용.
         edited: Option<String>,
+    },
+    /// 소스맵에 든 원본. 내용이 없으면 주소에서 받는다.
+    Original {
+        url: String,
+        text: Option<Arc<str>>,
     },
     Curl(Box<RequestEntry>),
     Text(String),
@@ -312,10 +349,15 @@ pub enum Effect {
     },
     Navigate(String),
     /// 사용자가 입력한 JS. `sh` 구문이 들어 있으면 로컬 명령을 실행하므로 Insert 제출로만 만든다.
-    /// `frame`은 디버거가 멈춘 호출 스택. 있으면 그 자리의 변수를 쓴다.
     Eval {
         source: String,
-        frame: Option<String>,
+        place: Place,
+    },
+    /// 자동 완성에 쓸 이름을 받는다. 부작용이 있는 식은 실행하지 않는다.
+    Complete {
+        serial: u64,
+        base: Option<String>,
+        place: Place,
     },
     /// 돌고 있는 `Eval`이나 `Destination::Pipe`를 중단한다.
     Cancel,
@@ -340,6 +382,19 @@ pub enum Effect {
     },
     LoadCode(ExportItem),
     SetBreakpoint(Breakpoint),
+    /// 중단점을 모두 건 다음에 `resume`을 실행한다.
+    Rebind {
+        breakpoints: Vec<Breakpoint>,
+        resume: Option<FrameNo>,
+    },
+    LoadMap {
+        script: String,
+        /// 스크립트와 소스맵의 주소.
+        url: String,
+        map: String,
+    },
+    /// 소스맵이 있는 스크립트를 실행하기 전에 멈추게 한다.
+    WaitForMaps(bool),
     RemoveBreakpoint(String),
     EnableBreakpoints(bool),
     /// 예외에서 멈출지. `none`, `uncaught`, `all`.
@@ -419,7 +474,7 @@ pub struct App {
     styles_of: Option<NodeId>,
     positions: Positions,
     editing: Option<Session>,
-    replaced: Option<Place>,
+    replaced: Option<NodePlace>,
     /// 고친 순서대로, 되돌릴 때 명령을 보낼 세션.
     undoable: Vec<FrameNo>,
     redoable: Vec<FrameNo>,
@@ -446,8 +501,13 @@ pub struct App {
     quitting: bool,
     size: (u16, u16),
     keys: Keys,
-    history: Vec<String>,
+    /// 콘솔, `:`, `/`에 입력한 것.
+    histories: [Vec<String>; 3],
     history_at: usize,
+    /// 이전 입력을 불러오기 전에 치던 글자.
+    typed: String,
+    completer: Completer,
+    places: Places,
     draft: String,
 }
 
@@ -513,8 +573,11 @@ impl App {
             quitting: false,
             size: (80, 24),
             keys: Keys::default(),
-            history: Vec::new(),
+            histories: Default::default(),
             history_at: 0,
+            typed: String::new(),
+            completer: Completer::default(),
+            places: Places::default(),
             draft: String::new(),
         }
     }
@@ -583,6 +646,8 @@ impl App {
         self.panel_pending = false;
         self.refreshed = None;
         self.reset_debugger();
+        self.places = Places::default();
+        self.completer = Completer::default();
         self.intercept.held.clear();
         self.popup = None;
         self.under = None;
@@ -715,7 +780,7 @@ impl App {
             Some(Popup::Request { pager, .. } | Popup::Output { pager }) => pager.search.as_ref(),
             Some(Popup::Tabs { search, .. } | Popup::Styles { search, .. }) => search.as_ref(),
             Some(Popup::Code(code)) => code.search.as_ref(),
-            Some(Popup::Debug { .. } | Popup::Rules { .. }) => None,
+            Some(Popup::Debug { .. } | Popup::Rules { .. } | Popup::Places { .. }) => None,
             None => self.searches[self.view as usize].as_ref(),
         }
     }
@@ -798,7 +863,11 @@ impl App {
 
     // --- 입력 ---
 
-    fn on_key(&mut self, key: KeyEvent, burst: bool) -> Vec<Effect> {
+    fn on_key(&mut self, mut key: KeyEvent, burst: bool) -> Vec<Effect> {
+        // Windows에서는 Ctrl-[가 Esc로 바뀌지 않고 그대로 온다.
+        if key.code == KeyCode::Char('[') && key.modifiers == KeyModifiers::CONTROL {
+            key = KeyEvent::from(KeyCode::Esc);
+        }
         self.offsets[self.view as usize] = self.offset();
         if !burst {
             self.notice("");
@@ -810,6 +879,7 @@ impl App {
                 None => vec![],
             },
             Mode::Edit if self.in_editor() => self.edit_text(key, burst),
+            Mode::Insert => self.type_js(key, burst),
             _ => self.edit(key, burst),
         };
         self.keep_editor_top();
@@ -817,16 +887,33 @@ impl App {
         effects
     }
 
+    fn type_js(&mut self, key: KeyEvent, burst: bool) -> Vec<Effect> {
+        if let Some(effects) = self.choose_completion(key, burst) {
+            return effects;
+        }
+        let mut effects = self.edit(key, burst);
+        self.completer.shown = None;
+        let typed = matches!(key.code, KeyCode::Char(_)) && !key.modifiers.contains(KeyModifiers::CONTROL);
+        self.completer.retries = 0;
+        if self.mode == Mode::Insert && !burst && (typed || key.code == KeyCode::Backspace) {
+            effects.extend(self.suggest());
+        }
+        effects
+    }
+
     fn on_paste(&mut self, text: &str) {
-        if self.mode != Mode::Normal {
+        self.completer.shown = None;
+        if self.in_editor() {
+            self.paste_in_editor(text);
+        } else if self.mode != Mode::Normal {
             self.prompt.insert(text);
-            if text.contains(['\n', '\r']) && !self.in_editor() {
+            if text.contains(['\n', '\r']) {
                 self.warn_about_paste();
             }
         }
     }
 
-    fn warn_about_paste(&mut self) {
+    pub(super) fn warn_about_paste(&mut self) {
         self.notice("붙여넣은 줄바꿈은 실행하지 않습니다. 확인한 뒤 Enter를 누르세요");
     }
 
@@ -841,8 +928,11 @@ impl App {
             self.leave_prompt();
             return vec![];
         }
-        if self.mode == Mode::Insert && matches!(key.code, KeyCode::Up | KeyCode::Down) {
-            self.recall(key.code == KeyCode::Up);
+        let side = key.modifiers == KeyModifiers::CONTROL;
+        let older = key.code == KeyCode::Up || side && key.code == KeyCode::Char('p');
+        let newer = key.code == KeyCode::Down || side && key.code == KeyCode::Char('n');
+        if (older || newer) && self.history_slot().is_some() {
+            self.recall(older);
             return vec![];
         }
         match self.prompt.feed(key, burst) {
@@ -856,15 +946,36 @@ impl App {
                 self.leave_prompt();
                 vec![]
             }
-            LineResult::Submit(text) => match std::mem::replace(&mut self.mode, Mode::Normal) {
-                Mode::Command => self.run_command(text.trim()),
-                Mode::Search => self.start_search(text),
-                Mode::Edit => self.submit_line(&text),
-                mode => {
-                    self.mode = mode;
-                    self.evaluate(text)
+            LineResult::Submit(text) => {
+                if let Some(slot @ 1..) = self.history_slot() {
+                    self.remember_input(slot, text.trim());
                 }
-            },
+                self.submit(text)
+            }
+        }
+    }
+
+    fn submit(&mut self, text: String) -> Vec<Effect> {
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Command => self.run_command(text.trim()),
+            Mode::Search => self.start_search(text),
+            Mode::Edit => self.submit_line(&text),
+            mode => {
+                self.mode = mode;
+                self.evaluate(text)
+            }
+        }
+    }
+
+    /// 지금 입력하는 것을 남길 `histories`의 번호.
+    fn history_slot(&self) -> Option<usize> {
+        [Mode::Insert, Mode::Command, Mode::Search].iter().position(|m| *m == self.mode)
+    }
+
+    fn remember_input(&mut self, slot: usize, text: &str) {
+        let history = &mut self.histories[slot];
+        if !text.is_empty() && history.last().is_none_or(|last| last != text) {
+            history.push(text.into());
         }
     }
 
@@ -873,7 +984,8 @@ impl App {
         self.prompt.multiline = false;
         let text = if mode == Mode::Insert { std::mem::take(&mut self.draft) } else { String::new() };
         self.prompt.set(&text);
-        self.history_at = self.history.len();
+        self.history_at = self.history_slot().map_or(0, |n| self.histories[n].len());
+        self.completer.forget();
     }
 
     fn leave_prompt(&mut self) {
@@ -886,17 +998,18 @@ impl App {
     }
 
     fn recall(&mut self, older: bool) {
-        let at = if older { self.history_at.saturating_sub(1) } else { self.history_at + 1 };
-        let at = at.min(self.history.len());
+        let Some(slot) = self.history_slot() else { return };
+        let last = self.histories[slot].len();
+        let at = if older { self.history_at.saturating_sub(1) } else { self.history_at + 1 }.min(last);
         if at == self.history_at {
             return;
         }
-        if self.history_at == self.history.len() {
-            self.draft = self.prompt.take();
+        if self.history_at == last {
+            self.typed = self.prompt.take();
         }
-        match self.history.get(at) {
+        match self.histories[slot].get(at) {
             Some(text) => self.prompt.set(text),
-            None => self.prompt.set(&std::mem::take(&mut self.draft)),
+            None => self.prompt.set(&std::mem::take(&mut self.typed)),
         }
         self.history_at = at;
     }
@@ -910,23 +1023,24 @@ impl App {
             (_, true) => Some(BUSY),
             _ => None,
         };
+        let problem = problem.or_else(|| {
+            self.lost_place()
+                .then_some("고른 iframe이나 워커가 사라졌습니다. Enter를 누르면 페이지에서 실행합니다")
+        });
         if let Some(problem) = problem {
             self.prompt.set(&source);
             self.error(problem);
             return vec![];
         }
-        if self.history.last() != Some(&source) {
-            self.history.push(source.clone());
-        }
-        self.history_at = self.history.len();
+        self.remember_input(0, &source);
+        self.history_at = self.histories[0].len();
         self.draft.clear();
         // 필터가 켜져 있으면 결과가 보이지 않는다.
         self.console_filter = 0;
         self.following[View::Console as usize] = true;
         self.push_console(ConsoleEntry::new(Level::Input, source.trim_end()));
         self.running = true;
-        let frame = self.debugger.paused().and_then(|p| p.frames.get(p.at)).map(|f| f.id.clone());
-        vec![Effect::Eval { source, frame }]
+        vec![Effect::Eval { source, place: self.place() }]
     }
 
     fn run_command(&mut self, line: &str) -> Vec<Effect> {
@@ -956,6 +1070,9 @@ impl App {
             "reload" => return self.reload(false),
             "goto" if argument.trim().is_empty() => self.error("주소를 입력하세요. 예: :goto localhost:3000"),
             "goto" => return vec![Effect::Navigate(normalize_url(argument.trim()))],
+            number if argument.is_empty() && number.parse::<usize>().is_ok() => {
+                self.go_to_line(number.parse().unwrap_or(1));
+            }
             "pause" => return vec![Effect::Pause],
             "breakpoints" | "catch" | "throttle" | "device" | "shot" | "shot!" => {
                 return self.run_setting(name, argument.trim());
@@ -1019,6 +1136,7 @@ impl App {
                 return match self.view {
                     View::Sources => self.open_debug(),
                     View::Network => self.open_rules(),
+                    View::Console => self.open_places(),
                     _ => self.open_styles(),
                 };
             }
@@ -1038,6 +1156,12 @@ impl App {
             Action::Up => self.step(-1),
             Action::HalfDown => self.step(half),
             Action::HalfUp => self.step(-half),
+            Action::PageDown => self.step(self.page() as isize),
+            Action::PageUp => self.step(-(self.page() as isize)),
+            Action::Center | Action::ToTop | Action::ToBottom => {
+                let above = self.rows_above(action);
+                self.offsets[self.view as usize] = self.cursor().saturating_sub(above);
+            }
             Action::Top => self.step(isize::MIN),
             Action::Bottom => self.step(isize::MAX),
             Action::Left if self.view == View::Elements => self.fold(),
@@ -1108,6 +1232,31 @@ impl App {
         self.toggle_rule(if action == Action::Block { Reply::Block } else { Reply::Stop })
     }
 
+    /// `zz`, `zt`, `zb`에서 커서 위에 보일 줄의 수.
+    fn rows_above(&self, action: Action) -> usize {
+        match action {
+            Action::Center => self.page() / 2,
+            Action::ToTop => 0,
+            _ => self.page() - 1,
+        }
+    }
+
+    /// `:120`. 코드와 상세 화면에서는 줄, 목록에서는 항목.
+    fn go_to_line(&mut self, number: usize) {
+        let (at, page) = (number.saturating_sub(1), self.page());
+        match &mut self.popup {
+            Some(Popup::Code(code)) => code.go(at, 0, page),
+            Some(Popup::Request { pager, .. } | Popup::Output { pager }) => {
+                pager.scroll = at;
+                pager.scroll_by(0, page);
+            }
+            _ => {
+                self.step(isize::MIN);
+                self.step(at as isize);
+            }
+        }
+    }
+
     fn neighbor(&self, distance: usize) -> View {
         View::ALL[(self.view as usize + distance) % View::ALL.len()]
     }
@@ -1172,6 +1321,7 @@ impl App {
         let taken = match self.popup {
             Some(Popup::Debug { cursor, .. }) => self.act_in_debug(action, cursor),
             Some(Popup::Rules { cursor, .. }) => self.act_in_rules(action, cursor),
+            Some(Popup::Places { cursor }) => self.act_in_places(action, cursor),
             _ => None,
         };
         if let Some(effects) = taken {
@@ -1186,6 +1336,15 @@ impl App {
             Action::Up => -1,
             Action::HalfDown => half,
             Action::HalfUp => -half,
+            Action::PageDown => page as isize,
+            Action::PageUp => -(page as isize),
+            Action::Center | Action::ToTop | Action::ToBottom => {
+                let above = self.rows_above(action);
+                if let Some(Popup::Code(code)) = &mut self.popup {
+                    code.top = code.cursor.saturating_sub(above);
+                }
+                return vec![];
+            }
             Action::Top => isize::MIN,
             Action::Bottom => isize::MAX,
             Action::Quit | Action::Escape => {
@@ -1256,6 +1415,13 @@ impl App {
             Some(Popup::Debug { cursor, .. }) => {
                 *cursor =
                     cursor.saturating_add_signed(delta).min(self.debugger.rows().len().saturating_sub(1));
+            }
+            Some(Popup::Places { cursor }) => {
+                *cursor = cursor.saturating_add_signed(delta);
+                let last = self.spots().len() - 1;
+                if let Some(Popup::Places { cursor }) = &mut self.popup {
+                    *cursor = (*cursor).min(last);
+                }
             }
             Some(Popup::Rules { cursor, top }) => {
                 let last = self.intercept.rules.len().saturating_sub(1);
@@ -1490,7 +1656,7 @@ impl App {
                 next.is_some()
             }
             Some(Popup::Code(code)) => code.find(query, forward, page),
-            Some(Popup::Debug { .. } | Popup::Rules { .. }) | None => true,
+            Some(Popup::Debug { .. } | Popup::Rules { .. } | Popup::Places { .. }) | None => true,
         };
         self.keep_styles_top();
         if !found {
@@ -1509,7 +1675,7 @@ impl App {
             View::Elements => vec![],
             View::Console => {
                 let entries = visible.iter().filter_map(|n| self.console.get(*n));
-                entries.map(|e| format!("{} {}", e.text, e.source)).collect()
+                entries.map(|e| format!("{} {}", e.text, self.log_source(e))).collect()
             }
             View::Network => {
                 visible.iter().filter_map(|n| self.network.entries().get(*n)).map(request).collect()
@@ -1543,6 +1709,10 @@ impl App {
     }
 
     fn source_item(&self, resource: Resource) -> ExportItem {
+        if resource.kind == "Source" {
+            let text = self.debugger.original_text(&resource.url);
+            return ExportItem::Original { url: resource.url, text };
+        }
         let mut requests = self.network.entries().iter().rev();
         let request = requests.find(|r| r.url == resource.url && missing_body(r).is_none());
         // HTML 안의 `<style>`도 주소가 그 HTML이다.
@@ -1562,7 +1732,7 @@ impl App {
                 self.style_text(*cursor).map(ExportItem::Text).ok_or_else(nothing)
             }
             (Some(Popup::Code(code)), _) => Ok(ExportItem::Text(code.text.clone())),
-            (Some(Popup::Debug { .. } | Popup::Rules { .. }), _) => Err(nothing()),
+            (Some(Popup::Debug { .. } | Popup::Rules { .. } | Popup::Places { .. }), _) => Err(nothing()),
             (Some(Popup::Output { pager }), _) => Ok(ExportItem::Text(pager.text.clone())),
             (Some(Popup::Request { .. }), _) | (None, View::Network) => {
                 let request = self.selected_request().ok_or_else(nothing)?;
@@ -1590,7 +1760,7 @@ impl App {
             }
             (None, View::Console) => {
                 let entry = self.selected_log().ok_or_else(nothing)?;
-                let text = entry.text.clone();
+                let text = self.debugger.map_stack(&entry.text);
                 Ok(match &entry.object_id {
                     Some(id) => ExportItem::RemoteJson { object_id: id.clone(), fallback: text },
                     None => ExportItem::Text(text),
@@ -1651,11 +1821,18 @@ impl App {
             self.live.page_changed();
         }
         let session = params["session"].as_u64().unwrap_or_default();
+        if method.starts_with("Page.frame") {
+            self.on_place_event(method, params);
+        }
         if matches!(method.as_str(), "DOM.frameDocument" | "DOM.frameGone") {
             // 문서와 함께 그 안의 되돌리기 기록도 사라진다.
             self.undoable.retain(|s| *s != session);
             self.redoable.retain(|s| *s != session);
             self.lose_edited_node_in(session);
+            if method == "DOM.frameGone" {
+                self.places.forget_session(session);
+                self.forget_scripts(session);
+            }
         }
         let main_frame = |id: &Value| self.target.as_ref().is_some_and(|t| *id == *t.id);
         match method.split_once('.').map_or("", |(domain, _)| domain) {
@@ -1677,14 +1854,20 @@ impl App {
                     return vec![Effect::RefreshAttributes(ids)];
                 }
                 DomChange::Updated if params["nodeId"].as_i64() == self.styled => self.styled = None,
-                DomChange::None | DomChange::Updated if method == "DOM.frameGone" => {
-                    self.forget_scripts(session);
-                }
                 DomChange::None | DomChange::Updated => {}
             },
             "Debugger" => return self.on_debugger(method, params),
             "Fetch" if method == "Fetch.requestPaused" => return self.on_request_paused(params),
-            "Runtime" if method == "Runtime.executionContextsCleared" => self.forget_scripts(session),
+            "Runtime" if method == "Runtime.executionContextsCleared" => {
+                self.places.clear_contexts(session);
+                self.forget_scripts(session);
+                self.completer.forget();
+            }
+            "Target" => self.on_place_event(method, params),
+            "Runtime" if method.starts_with("Runtime.executionContext") => {
+                self.on_place_event(method, params)
+            }
+            "Log" if self.places.repeats(params) => {}
             "Network" => {
                 self.sources_stale |= method == "Network.loadingFinished";
                 if method == "Network.loadingFailed" {
@@ -1815,7 +1998,7 @@ impl App {
                     Ok(sources) => {
                         let v = View::Sources as usize;
                         let url = self.sources.get(self.cursors[v]).map(|r| r.url.clone());
-                        self.sources = sources;
+                        self.sources = self.debugger.add_scripts(sources);
                         let at = self.sources.iter().position(|r| Some(&r.url) == url.as_ref());
                         self.cursors[v] = at.unwrap_or(0);
                     }
@@ -1848,6 +2031,7 @@ impl App {
                 if std::mem::take(&mut self.running) || std::mem::take(&mut self.suspended) {
                     self.push_console(result.unwrap_or_else(|error| ConsoleEntry::new(Level::Error, error)));
                     // 콘솔에서 변수를 바꿨을 수 있다.
+                    self.completer.forget();
                     return self.load_variables();
                 }
             }
@@ -1880,7 +2064,10 @@ impl App {
             Outcome::Cookie(Ok((old, text))) => self.open_cookie(old, text),
             Outcome::Code { item, result } => return self.on_code(item, result),
             Outcome::Breakpoint(result) => return self.on_breakpoint(result),
+            Outcome::Rebound(list) => return self.on_rebound(list),
+            Outcome::Map { script, map } => return self.on_map(&script, map),
             Outcome::Properties { object, path, list } => return self.on_properties(&object, &path, list),
+            Outcome::Completions { serial, base, names } => return self.on_completions(serial, base, names),
             Outcome::Answer { url, result } => self.open_answer(url, result),
             Outcome::Html { node, result: Ok(html) } => self.open_html(node, html),
             Outcome::Edited { edit, result } => return self.on_edited(edit, result),

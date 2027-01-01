@@ -40,10 +40,13 @@ pub fn resources(tree: &Value) -> Vec<Resource> {
     out
 }
 
-/// 문서, 스크립트, 스타일시트 순서.
+/// 문서, 직접 쓴 원본, 스크립트, 스타일시트, 라이브러리의 원본 순서.
 pub fn sort_resources(list: &mut [Resource]) {
-    let order = |kind: &str| ["Document", "Script", "Stylesheet"].iter().position(|k| *k == kind);
-    list.sort_by_key(|r| order(&r.kind));
+    let order = |r: &Resource| match r.kind.as_str() {
+        "Source" if r.url.contains("/node_modules/") || r.url.contains("/webpack/") => 4,
+        kind => ["Document", "Source", "Script", "Stylesheet"].iter().position(|k| *k == kind).unwrap_or(5),
+    };
+    list.sort_by_key(order);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

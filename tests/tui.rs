@@ -169,12 +169,14 @@ async fn edits_a_page_from_the_keyboard() {
     tui.keys("\x1b");
     tui.until("elements", |s| s.contains("<body"));
     tui.keys("e");
-    tui.until("editor", |s| s.contains("EDIT") && s.contains("Ctrl-s"));
-    tui.keys("<hr>\r");
+    tui.until("editor", |s| s.contains(":w 적용"));
+    tui.keys("i<hr>\r");
     tui.until("two rows", |s| {
         s.lines().nth(1).is_some_and(|l| l.trim_end() == "<hr>") && s.contains("\n<p>본문</p>")
     });
-    tui.keys("\x13");
+    tui.keys("\x1b");
+    tui.until("normal", |s| s.contains(":w 적용"));
+    tui.submit(":w");
     tui.until("new node", |s| s.contains("<hr>") && s.contains("고쳤습니다"));
     // 부하가 커서 앞의 키가 몰려 들어갔으면, 붙여넣기로 보고 잠시 되돌리기를 받지 않는다.
     std::thread::sleep(Duration::from_millis(700));
@@ -193,7 +195,10 @@ async fn debugs_from_the_keyboard() {
     tui.until("files", |s| s.contains("HTML"));
     tui.keys("\r");
     tui.until("code", |s| s.contains("  3 │   const next"));
-    tui.keys("jjb");
+    tui.keys("jj");
+    // 부하가 커서 키가 몰리면 중단점 같은 키는 받지 않는다.
+    std::thread::sleep(Duration::from_millis(700));
+    tui.keys("b");
     let paused = |s: &str| s.contains("멈춤 ") && s.contains("n: 41") && s.contains("tick");
     tui.until("pause", paused);
     tui.keys("J");
@@ -206,6 +211,47 @@ async fn debugs_from_the_keyboard() {
     tui.submit(":breakpoints off");
     tui.keys("c");
     tui.until("running", |s| !s.contains("멈춤 "));
+    tui.submit(":q");
+    assert!(tui.exit().success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completes_and_edits_like_vim() {
+    let (_chrome, mut tui) = open("<title>제목</title><p id=p>foo bar</p>").await;
+    tui.keys("idocu");
+    // 몰려 들어간 키에는 목록을 띄우지 않는다. 그런 경우에도 다음 키에는 떠야 한다.
+    std::thread::sleep(Duration::from_millis(700));
+    tui.keys("m");
+    tui.until("list", |s| s.lines().any(|l| l.trim() == "document"));
+    tui.keys("\t.tit");
+    std::thread::sleep(Duration::from_millis(700));
+    tui.keys("l");
+    tui.until("property", |s| {
+        s.trim_end().ends_with("document.titl") && s.lines().any(|l| l.trim() == "title")
+    });
+    tui.keys("\t");
+    tui.until("accepted", |s| s.trim_end().ends_with("document.title"));
+    std::thread::sleep(Duration::from_millis(700));
+    tui.paste("\r");
+    tui.until("value", |s| s.contains("‹ 제목"));
+
+    tui.keys("\x1b1");
+    tui.submit("/foo bar");
+    tui.until("hit", |s| s.lines().any(|l| l.starts_with('>') && l.contains("foo bar")));
+    std::thread::sleep(Duration::from_millis(600));
+    tui.keys("e");
+    tui.until("editor", |s| s.contains(" NORMAL ") && s.contains(":w 적용"));
+    // `/bar`로 가서 단어를 바꾸고, `.`과 `u`까지 쓴 다음 적용한다.
+    tui.submit("/bar");
+    std::thread::sleep(Duration::from_millis(600));
+    tui.keys("ciw한글\x1b");
+    tui.until("changed", |s| s.contains("foo 한글</p>") && s.contains(" NORMAL "));
+    tui.keys("0yyp");
+    tui.until("pasted", |s| s.matches("foo 한글</p>").count() == 2);
+    tui.keys("u\x1b\x1b");
+    tui.until("kept", |s| s.matches("foo 한글</p>").count() == 1 && s.contains(":q!"));
+    tui.submit(":w");
+    tui.until("applied", |s| s.contains("고쳤습니다") && s.contains("foo 한글</p>"));
     tui.submit(":q");
     assert!(tui.exit().success());
 }

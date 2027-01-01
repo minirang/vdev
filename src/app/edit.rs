@@ -8,11 +8,12 @@ use super::intercept::Held;
 use super::styles::{Block, StyleKind, StyleLine, nudge};
 use super::*;
 use crate::cdp::tab::{FrameNo, frame_of_node, split_tag};
+use crate::input::vim::{Ask, Vim};
 
 /// 이보다 큰 내용은 한 줄씩 고치기에 너무 크고, 키를 누를 때마다 느려진다.
 const MAX_TEXT: usize = 256 << 10;
 
-const NODE_GONE: &str = "페이지가 새로고침되어 고치던 요소가 없습니다. Esc를 두 번 누르고 다시 고르세요";
+const NODE_GONE: &str = "페이지가 새로고침되어 고치던 요소가 없습니다. :q!로 닫고 다시 고르세요";
 
 /// 브라우저가 되돌릴 수 있는 수정.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,8 +127,7 @@ pub(super) struct Session {
     original: String,
     /// 편집기에서 맨 위에 보이는 줄.
     top: usize,
-    /// 고친 내용을 버릴지 한 번 물었다.
-    leaving: bool,
+    vim: Vim,
 }
 
 /// 스타일의 위치를 믿을 수 있는지. 고친 뒤 새 위치를 받기 전에 또 고치면 옛 위치에 쓰게 된다.
@@ -166,7 +166,7 @@ impl App {
         if self.prompt.multiline {
             self.prompt.move_to(0);
         }
-        self.editing = Some(Session { what, original: text.into(), top: 0, leaving: false });
+        self.editing = Some(Session { what, original: text.into(), top: 0, vim: Vim::default() });
     }
 
     /// 적용하지 못한 내용을 잃지 않게 다시 연다.
@@ -241,35 +241,60 @@ impl App {
         }
     }
 
-    /// 편집기의 키. Enter는 줄을 나누고 Ctrl-s로 적용한다.
+    /// 편집기의 Vim 상태.
+    pub fn vim(&self) -> Option<&Vim> {
+        self.editing.as_ref().filter(|_| self.in_editor()).map(|s| &s.vim)
+    }
+
+    pub(super) fn paste_in_editor(&mut self, text: &str) {
+        if let Some(session) = &mut self.editing {
+            session.vim.paste(&mut self.prompt, text);
+        }
+    }
+
+    /// 편집기의 키. 노멀 모드에서 시작하고 `:w`나 Ctrl-s로 적용한다.
     pub(super) fn edit_text(&mut self, key: KeyEvent, burst: bool) -> Vec<Effect> {
-        let ctrl = |c: char| {
-            let pressed = matches!(key.code, KeyCode::Char(k) if from_hangul(k, false) == c);
-            pressed && key.modifiers == KeyModifiers::CONTROL
-        };
-        let (width, page) = (self.editor_width(), self.page() as isize);
-        let Some(session) = &mut self.editing else { return vec![] };
-        let asked = std::mem::take(&mut session.leaving);
-        match key.code {
-            KeyCode::Esc => {
-                if asked || self.prompt.text() == session.original {
-                    self.leave_prompt();
-                } else {
-                    session.leaving = true;
-                    self.error("고친 내용을 버리려면 Esc를 한 번 더 누르세요");
+        // 컴퓨터가 바쁘면 직접 친 키도 몰려 온다. 글자를 쓰는 중이 아니면 명령으로 읽고, 적용하거나 닫지만 않는다.
+        let writing = self.vim().is_some_and(|v| v.inserting || v.command.is_some());
+        if burst && writing {
+            match key.code {
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.paste_in_editor(&c.to_string());
+                    return vec![];
                 }
+                KeyCode::Enter if self.vim().is_some_and(|v| v.command.is_some()) => {
+                    self.warn_about_paste();
+                    return vec![];
+                }
+                KeyCode::Enter => {
+                    self.paste_in_editor("\n");
+                    return vec![];
+                }
+                KeyCode::Tab => {
+                    self.paste_in_editor("\t");
+                    return vec![];
+                }
+                _ => {}
             }
-            _ if ctrl('c') => return self.edit_text(KeyEvent::from(KeyCode::Esc), burst),
-            _ if ctrl('s') => return self.submit_editor(),
-            KeyCode::Enter => self.prompt.insert("\n"),
-            KeyCode::Tab if !burst => self.prompt.insert("  "),
-            KeyCode::Up => self.prompt.move_rows(-1, width),
-            KeyCode::Down => self.prompt.move_rows(1, width),
-            KeyCode::PageUp => self.prompt.move_rows(-page, width),
-            KeyCode::PageDown => self.prompt.move_rows(page, width),
-            _ => {
-                self.prompt.feed(key, burst);
+        }
+        if matches!(key.code, KeyCode::Char(c) if from_hangul(c, false) == 's')
+            && key.modifiers == KeyModifiers::CONTROL
+        {
+            return self.submit_editor();
+        }
+        let (width, page) = (self.editor_width(), self.page());
+        let Some(session) = &mut self.editing else { return vec![] };
+        match session.vim.feed(&mut self.prompt, key, width, page) {
+            Ask::Nothing => {}
+            Ask::Close if self.prompt.text() != session.original => {
+                self.error("고친 내용이 있습니다. :w로 적용하거나 :q!로 버리세요");
             }
+            Ask::Save | Ask::Close | Ask::Discard if burst => {
+                self.notice("키가 한꺼번에 들어와서 닫지 않았습니다. 한 번 더 입력하세요");
+            }
+            Ask::Save => return self.submit_editor(),
+            Ask::Close | Ask::Discard => self.leave_prompt(),
+            Ask::Problem(text) => self.error(text),
         }
         vec![]
     }
@@ -309,6 +334,10 @@ impl App {
     pub(super) fn edit_file(&mut self) -> Vec<Effect> {
         let Some(code) = self.code() else { return vec![] };
         let (item, text) = (code.item.clone(), code.text.clone());
+        if matches!(item, ExportItem::Original { .. }) {
+            self.error("번들하기 전의 원본이라서 여기서는 고칠 수 없습니다. 에디터에서 고치세요");
+            return vec![];
+        }
         let at = code.rows.get(code.cursor).map_or(0, |r| r.range.start);
         let ExportItem::Resource { mut resource, sheet, .. } = item else { return vec![] };
         if resource.frame.is_empty() {

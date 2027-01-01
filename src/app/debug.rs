@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use super::code::Code;
 use super::console::format_value;
 use super::edit::Editing;
+use super::panels::sort_resources;
 use super::*;
 use crate::cdp::tab::{FrameNo, split_tag};
 
@@ -26,12 +27,33 @@ pub struct Breakpoint {
     pub line: usize,
     pub column: usize,
     pub condition: String,
+    /// 원본에 걸었으면 실제로 멈출 번들의 자리.
+    pub bundled: Option<Spot>,
+    /// 방금 걸었을 때 Chrome이 번들에서 고른 줄과 열.
+    pub landed: Option<(usize, usize)>,
     /// 그 줄의 코드가 페이지에 있는지. 아직 불러오지 않은 파일이면 불러올 때 걸린다.
     pub bound: bool,
 }
 
+/// 스크립트의 주소, 줄, 열.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spot {
+    pub url: String,
+    pub line: usize,
+    pub column: usize,
+}
+
+enum Map {
+    None,
+    Loading,
+    Ready(Arc<SourceMap>),
+}
+
 struct Script {
     url: String,
+    /// 소스맵은 줄을 스크립트의 처음부터 센다.
+    start: (usize, usize),
+    map: Map,
     /// HTML 안에 든 스크립트. 줄 번호를 문서의 처음부터 센다.
     inline: bool,
     order: usize,
@@ -47,6 +69,14 @@ pub struct CallFrame {
     roots: Vec<Property>,
 }
 
+impl CallFrame {
+    /// 변수가 든 객체. 전역은 뺀다.
+    pub(super) fn scopes(&self) -> Vec<String> {
+        let local = self.roots.iter().filter(|r| !matches!(r.name.as_str(), "this" | "반환값" | "Global"));
+        local.filter_map(|r| r.object.clone()).collect()
+    }
+}
+
 pub struct Paused {
     session: FrameNo,
     pub frames: Vec<CallFrame>,
@@ -54,6 +84,8 @@ pub struct Paused {
     pub reason: String,
     /// 한 단계 실행하는 중. 곧 다시 멈추므로 잠시 그대로 보여 준다.
     moving: bool,
+    /// 계속 실행하라고 했다. 이 자리의 변수는 이제 쓸 수 없다.
+    leaving: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +123,18 @@ pub struct Debugger {
     pub off: bool,
     /// 내용을 기다리는 파일.
     opening: Option<Opening>,
+    stepping: Option<Stepping>,
+    /// 소스맵을 기다리느라 실행 전에 세워 둔 스크립트와 그 세션.
+    waiting: Vec<(String, FrameNo)>,
+    watching_maps: bool,
+}
+
+/// 원본에서 한 줄을 실행하는 중. 번들에서 멈춘 곳이 아직 같은 줄이면 더 간다.
+struct Stepping {
+    step: Step,
+    from: Spot,
+    depth: usize,
+    left: u8,
 }
 
 struct Opening {
@@ -106,8 +150,105 @@ impl Debugger {
         self.paused.last()
     }
 
+    /// 콘솔이 변수를 쓸 수 있는, 지금 고른 호출 스택.
+    pub(super) fn held_frame(&self) -> Option<&CallFrame> {
+        let paused = self.paused().filter(|p| !p.moving && !p.leaving)?;
+        paused.frames.get(paused.at)
+    }
+
     fn url_of(&self, script: &str) -> &str {
         self.scripts.get(script).map_or("", |s| &s.url)
+    }
+
+    /// 번들의 자리가 원본의 어디인지.
+    pub fn original(&self, script: &str, line: usize, column: usize) -> Option<Spot> {
+        let script = self.scripts.get(script)?;
+        let Map::Ready(map) = &script.map else { return None };
+        let (first, indent) = script.start;
+        let row = line.checked_sub(first)?;
+        let column = if row == 0 { column.saturating_sub(indent) } else { column };
+        let (source, line, column) = map.original(row, column)?;
+        Some(Spot { url: map.sources[source].url.clone(), line, column })
+    }
+
+    /// 마지막으로 읽은 스크립트 중에서 원본 `url`이 든 것.
+    fn bundle_of(&self, url: &str) -> Option<(&Script, &SourceMap, usize)> {
+        let holds = |script: &'_ Script| match &script.map {
+            Map::Ready(map) => map.find(url),
+            _ => None,
+        };
+        let found = self.scripts.values().filter(|s| holds(s).is_some()).max_by_key(|s| s.order)?;
+        let Map::Ready(map) = &found.map else { return None };
+        Some((found, map, holds(found)?))
+    }
+
+    fn bundled(&self, url: &str, line: usize, column: usize) -> Option<Spot> {
+        let (script, map, source) = self.bundle_of(url)?;
+        let (row, column) = map.generated(source, line, column)?;
+        let column = if row == 0 { column + script.start.1 } else { column };
+        Some(Spot { url: script.url.clone(), line: row + script.start.0, column })
+    }
+
+    pub(super) fn original_text(&self, url: &str) -> Option<Arc<str>> {
+        let (_, map, source) = self.bundle_of(url)?;
+        map.sources[source].text.clone()
+    }
+
+    /// 페이지가 읽은 파일에 워커의 스크립트와 원본을 더한다. 원본이 있는 번들은 같은 주소일 때만 숨긴다.
+    pub(super) fn add_scripts(&self, mut list: Vec<Resource>) -> Vec<Resource> {
+        let mut known: HashSet<String> = list.iter().map(|r| r.url.clone()).collect();
+        let mut scripts: Vec<&Script> = self.scripts.values().collect();
+        scripts.sort_by_key(|s| s.order);
+        let mut add = |url: &str, kind: &str, known: &mut HashSet<String>| {
+            if known.insert(url.into()) {
+                let (frame, url, kind) = (String::new(), url.into(), kind.into());
+                list.push(Resource { frame, url, kind, size: 0 });
+            }
+        };
+        let mut originals = HashSet::new();
+        for script in &scripts {
+            let Map::Ready(map) = &script.map else { continue };
+            for source in &map.sources {
+                if !source.url.is_empty() && originals.insert(source.url.clone()) {
+                    known.remove(&source.url);
+                    add(&source.url, "Source", &mut known);
+                }
+            }
+        }
+        for script in scripts {
+            let own = script.url.contains("://") && !script.url.contains("-extension://") && !script.inline;
+            // 번들러가 원본마다 따로 실행한 조각은 원본으로 충분하다.
+            let piece = matches!(script.map, Map::Ready(_)) && !script.url.starts_with("http");
+            if own && !piece {
+                add(&script.url, "Script", &mut known);
+            }
+        }
+        list.retain(|r| r.kind == "Source" || !originals.contains(&r.url));
+        sort_resources(&mut list);
+        list
+    }
+
+    /// 오류 메시지의 호출 스택에 적힌 자리를 원본으로 바꾼다.
+    pub fn map_stack(&self, text: &str) -> String {
+        let place = |word: &str| {
+            let (rest, column) = word.rsplit_once(':')?;
+            let (url, line) = rest.rsplit_once(':')?;
+            let (line, column) = (line.parse::<usize>().ok()?, column.parse::<usize>().ok()?);
+            let script = self.script_for(url)?;
+            let spot = self.original(&script, line.checked_sub(1)?, column.checked_sub(1)?)?;
+            Some(format!("{}:{}:{}", spot.url, spot.line + 1, spot.column + 1))
+        };
+        let edge = |c: char| c.is_whitespace() || matches!(c, '(' | ')');
+        let words = text.split_inclusive(edge).map(|word| {
+            let bare = word.trim_end_matches(edge);
+            let mapped = Some(bare).filter(|w| w.contains("://")).and_then(place);
+            mapped.map_or_else(|| word.to_string(), |mapped| mapped + &word[bare.len()..])
+        });
+        words.collect()
+    }
+
+    fn has_bundled_breakpoint(&self) -> bool {
+        self.breakpoints.iter().any(|b| b.bundled.is_some())
     }
 
     /// `url`에서 마지막으로 읽은 스크립트.
@@ -118,10 +259,14 @@ impl Debugger {
 
     /// 프로그램이 멈춰 있는 파일과 줄. `app.js:12`.
     pub fn place(&self, frame: &CallFrame) -> String {
-        let url = self.url_of(&frame.script);
+        let original = self.original(&frame.script, frame.line, frame.column);
+        let (url, line) = match &original {
+            Some(spot) => (spot.url.as_str(), spot.line),
+            None => (self.url_of(&frame.script), frame.line),
+        };
         let name = url.split(['?', '#']).next().unwrap_or_default().rsplit('/').find(|s| !s.is_empty());
         let (_, id) = split_tag(&frame.script);
-        format!("{}:{}", name.map_or(format!("VM{id}"), readable_url), frame.line + 1)
+        format!("{}:{}", name.map_or(format!("VM{id}"), readable_url), line + 1)
     }
 
     pub fn rows(&self) -> Vec<DebugRow> {
@@ -246,6 +391,10 @@ impl App {
     pub fn paused_in(&self, code: &Code) -> Option<(usize, usize)> {
         let paused = self.debugger.paused()?;
         let frame = paused.frames.get(paused.at)?;
+        if let ExportItem::Original { url, .. } = &code.item {
+            let spot = self.debugger.original(&frame.script, frame.line, frame.column)?;
+            return (spot.url == *url).then_some((spot.line, spot.column));
+        }
         let same = match &code.item {
             ExportItem::Resource { script: Some(script), .. } => *script == frame.script,
             _ => !code.url.is_empty() && self.debugger.url_of(&frame.script) == code.url,
@@ -283,23 +432,52 @@ impl App {
             "Debugger.scriptParsed" => {
                 let text = |key: &str| params[key].as_str().unwrap_or_default().to_string();
                 let inline = params["startLine"] != 0 || params["startColumn"] != 0;
+                let number = |key: &str| params[key].as_u64().unwrap_or_default() as usize;
+                let (id, url, map) = (text("scriptId"), text("url"), text("sourceMapURL"));
+                // 확장 프로그램의 코드는 디버깅할 일이 없다.
+                let wanted = !map.is_empty() && !url.contains("-extension://");
+                self.sources_stale |= url.contains("://") && !inline;
                 self.debugger.parsed += 1;
-                let script = Script { url: text("url"), inline, order: self.debugger.parsed };
-                self.debugger.scripts.insert(text("scriptId"), script);
+                let script = Script {
+                    url: url.clone(),
+                    start: (number("startLine"), number("startColumn")),
+                    map: if wanted { Map::Loading } else { Map::None },
+                    inline,
+                    order: self.debugger.parsed,
+                };
+                self.debugger.scripts.insert(id.clone(), script);
+                if wanted {
+                    return vec![Effect::LoadMap { script: id, url, map }];
+                }
             }
             "Debugger.breakpointResolved" => {
                 let id = params["breakpointId"].as_str().unwrap_or_default();
                 let place = &params["location"];
                 if let Some(found) = self.debugger.breakpoints.iter_mut().find(|b| b.id == id) {
                     found.bound = true;
-                    found.line = place["lineNumber"].as_u64().unwrap_or_default() as usize;
-                    found.column = place["columnNumber"].as_u64().unwrap_or_default() as usize;
+                    // 원본에 건 것은 원본의 줄을 그대로 보여 준다.
+                    if found.bundled.is_none() {
+                        found.line = place["lineNumber"].as_u64().unwrap_or_default() as usize;
+                        found.column = place["columnNumber"].as_u64().unwrap_or_default() as usize;
+                    }
                 }
             }
+            "Debugger.paused" if params["reason"] == "instrumentation" => {
+                let script = params["data"]["scriptId"].as_str().unwrap_or_default().to_string();
+                let loading =
+                    self.debugger.scripts.get(&script).is_some_and(|s| matches!(s.map, Map::Loading));
+                self.debugger.waiting.push((script.clone(), session));
+                return if loading { vec![] } else { self.rebind(&script) };
+            }
             "Debugger.paused" => {
-                let frames = params["callFrames"].as_array().into_iter().flatten().map(call_frame).collect();
+                let frames: Vec<_> =
+                    params["callFrames"].as_array().into_iter().flatten().map(call_frame).collect();
+                if let Some(effect) = self.step_on(session, &frames, params) {
+                    return vec![effect];
+                }
                 self.debugger.paused.retain(|p| p.session != session);
-                let paused = Paused { session, frames, at: 0, reason: reason(params), moving: false };
+                let paused =
+                    Paused { session, frames, at: 0, reason: reason(params), moving: false, leaving: false };
                 self.debugger.paused.push(paused);
                 // 콘솔에서 부른 함수가 멈췄으면, 멈춘 동안 콘솔을 다시 쓸 수 있게 한다.
                 self.suspended |= std::mem::take(&mut self.running);
@@ -316,10 +494,95 @@ impl App {
         vec![]
     }
 
+    /// 원본에서 아직 같은 줄이거나, 번들러가 넣은 코드에 들어왔으면 한 번 더 간다.
+    fn step_on(&mut self, session: FrameNo, frames: &[CallFrame], params: &Value) -> Option<Effect> {
+        let Stepping { step, from, depth, left } = self.debugger.stepping.take()?;
+        let hit = params["hitBreakpoints"].as_array().is_some_and(|b| !b.is_empty());
+        let stopped = hit || matches!(params["reason"].as_str(), Some("exception" | "promiseRejection"));
+        let top = frames.first().filter(|_| !stopped && left > 0)?;
+        let script = self.debugger.scripts.get(&top.script)?;
+        if !matches!(script.map, Map::Ready(_)) {
+            return None;
+        }
+        let same = match self.debugger.original(&top.script, top.line, top.column) {
+            Some(now) => (&now.url, now.line) == (&from.url, from.line) && frames.len() == depth,
+            None => true,
+        };
+        same.then(|| {
+            self.debugger.stepping = Some(Stepping { step, from, depth, left: left - 1 });
+            Effect::Step { session, step }
+        })
+    }
+
+    pub(super) fn on_map(&mut self, script: &str, map: Option<Arc<SourceMap>>) -> Vec<Effect> {
+        let Some(found) = self.debugger.scripts.get_mut(script) else { return self.rebind(script) };
+        found.map = map.map_or(Map::None, Map::Ready);
+        self.sources_stale = true;
+        let mut effects = self.rebind(script);
+        // 번들을 보고 있었으면 원본으로 바꾼다.
+        let paused = self.debugger.paused().and_then(|p| p.frames.get(p.at));
+        let here = paused.is_some_and(|f| f.script == script);
+        if here && self.view == View::Sources && self.mode == Mode::Normal && self.code().is_some() {
+            effects.extend(self.open_call_frame());
+        }
+        effects
+    }
+
+    /// 새로 읽은 번들에 원본의 중단점을 옮겨 걸고, 그러려고 세워 둔 스크립트를 실행한다.
+    fn rebind(&mut self, script: &str) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let mut moved = Vec::new();
+        for breakpoint in self.debugger.breakpoints.iter().filter(|b| b.bundled.is_some()) {
+            let Breakpoint { url, line, column, bundled, .. } = breakpoint;
+            let now = self.debugger.bundled(url, *line, *column);
+            if now.is_some() && now != *bundled {
+                effects.push(Effect::RemoveBreakpoint(breakpoint.id.clone()));
+                moved.push(Breakpoint { id: String::new(), bundled: now, ..breakpoint.clone() });
+            }
+        }
+        let gone =
+            |b: &Breakpoint| moved.iter().any(|m| (&m.url, m.line, m.column) == (&b.url, b.line, b.column));
+        self.debugger.breakpoints.retain(|b| !gone(b));
+        let at = self.debugger.waiting.iter().position(|(id, _)| id == script);
+        let resume = at.map(|n| self.debugger.waiting.remove(n).1);
+        if resume.is_some() || !moved.is_empty() {
+            effects.push(Effect::Rebind { breakpoints: moved, resume });
+        }
+        effects
+    }
+
+    pub(super) fn on_rebound(&mut self, list: Vec<Breakpoint>) -> Vec<Effect> {
+        for breakpoint in list {
+            let status = (self.status.clone(), self.status_is_error);
+            self.on_breakpoint(Ok(breakpoint));
+            (self.status, self.status_is_error) = status;
+        }
+        self.watch_maps().into_iter().collect()
+    }
+
+    /// 원본에 건 중단점이 있을 때만 소스맵을 기다린다.
+    fn watch_maps(&mut self) -> Option<Effect> {
+        let wanted = self.debugger.has_bundled_breakpoint();
+        (std::mem::replace(&mut self.debugger.watching_maps, wanted) != wanted)
+            .then_some(Effect::WaitForMaps(wanted))
+    }
+
+    /// 로그를 남긴 자리. 소스맵이 있으면 원본의 것.
+    pub fn log_source(&self, entry: &ConsoleEntry) -> String {
+        let spot = entry
+            .at
+            .as_ref()
+            .and_then(|(script, line, column)| self.debugger.original(script, *line, *column));
+        let Some(spot) = spot else { return entry.source.clone() };
+        let path = spot.url.split(['?', '#']).next().unwrap_or_default();
+        format!("{}:{}", path.rsplit('/').next().unwrap_or_default(), spot.line + 1)
+    }
+
     /// 문서가 바뀌면 `resumed` 없이 풀린다.
     pub(super) fn forget_scripts(&mut self, session: FrameNo) {
         self.debugger.forget_scripts(session);
         self.debugger.paused.retain(|p| p.session != session);
+        self.debugger.waiting.retain(|(_, s)| *s != session);
         if self.debugger.paused.is_empty() {
             self.debugger.variables.clear();
         }
@@ -359,6 +622,12 @@ impl App {
     pub(super) fn open_call_frame(&mut self) -> Vec<Effect> {
         let Some(paused) = self.debugger.paused() else { return vec![] };
         let Some(frame) = paused.frames.get(paused.at).cloned() else { return vec![] };
+        if let Some(Spot { url, line, column }) =
+            self.debugger.original(&frame.script, frame.line, frame.column)
+        {
+            let source = Resource { frame: String::new(), url, kind: "Source".into(), size: 0 };
+            return self.open_code(source, Some((line, column)), false);
+        }
         let at = Some((frame.line, frame.column));
         let script = self.debugger.scripts.get(&frame.script);
         let (url, inline) = script.map_or((String::new(), false), |s| (s.url.clone(), s.inline));
@@ -451,11 +720,17 @@ impl App {
             self.error("멈춰 있지 않습니다. Sources에서 b로 중단점을 거세요");
             return vec![];
         };
-        if paused.moving {
+        if paused.moving || paused.leaving {
             return vec![];
         }
         let session = paused.session;
         paused.moving = step != Step::Continue;
+        paused.leaving = step == Step::Continue;
+        let (top, depth) = (paused.frames.first().cloned(), paused.frames.len());
+        let from = top.and_then(|f| self.debugger.original(&f.script, f.line, f.column));
+        self.debugger.stepping = from
+            .filter(|_| matches!(step, Step::Over | Step::Into))
+            .map(|from| Stepping { step, from, depth, left: 50 });
         vec![Effect::Step { session, step }]
     }
 
@@ -551,8 +826,9 @@ impl App {
             (Action::Open, DebugRow::Breakpoint(n)) => {
                 let Breakpoint { url, line, column, .. } = self.debugger.breakpoints[*n].clone();
                 let known = self.sources.iter().find(|r| r.url == url).cloned();
+                let kind = if self.debugger.bundle_of(&url).is_some() { "Source" } else { "Script" };
                 let resource =
-                    known.unwrap_or(Resource { frame: String::new(), url, kind: "Script".into(), size: 0 });
+                    known.unwrap_or(Resource { frame: String::new(), url, kind: kind.into(), size: 0 });
                 return Some(self.open_code(resource, Some((line, column)), false));
             }
             (Action::Delete | Action::Break, DebugRow::Breakpoint(n)) => {
@@ -603,10 +879,22 @@ impl App {
         if !self.can_break() {
             return vec![];
         }
-        let Some(code) = self.code() else { return vec![] };
+        self.new_breakpoint().map(Effect::SetBreakpoint).into_iter().collect()
+    }
+
+    /// 커서가 있는 줄에 걸 중단점.
+    fn new_breakpoint(&mut self) -> Option<Breakpoint> {
+        let code = self.code()?;
         let (line, column) = code.place();
-        let wanted = Breakpoint { url: code.url.clone(), line, column, ..Breakpoint::default() };
-        vec![Effect::SetBreakpoint(wanted)]
+        let mut wanted = Breakpoint { url: code.url.clone(), line, column, ..Breakpoint::default() };
+        if matches!(code.item, ExportItem::Original { .. }) {
+            wanted.bundled = self.debugger.bundled(&wanted.url, line, column);
+            if wanted.bundled.is_none() {
+                self.error("이 줄 아래에는 실행되는 코드가 없습니다");
+                return None;
+            }
+        }
+        Some(wanted)
     }
 
     pub(super) fn edit_condition(&mut self) -> Vec<Effect> {
@@ -614,10 +902,7 @@ impl App {
             return vec![];
         }
         let old = self.breakpoint_here().map(|n| self.debugger.breakpoints[n].clone());
-        let Some(code) = self.code() else { return vec![] };
-        let (line, column) = code.place();
-        let wanted = Breakpoint { url: code.url.clone(), line, column, ..Breakpoint::default() };
-        let breakpoint = old.unwrap_or(wanted);
+        let Some(breakpoint) = old.or_else(|| self.new_breakpoint()) else { return vec![] };
         let condition = breakpoint.condition.clone();
         self.begin_edit(Editing::Condition(breakpoint), &condition);
         vec![]
@@ -633,12 +918,23 @@ impl App {
     fn remove_breakpoint(&mut self, n: usize) -> Vec<Effect> {
         let gone = self.debugger.breakpoints.remove(n);
         self.notice(format!("{}번째 줄의 중단점을 지웠습니다", gone.line + 1));
-        vec![Effect::RemoveBreakpoint(gone.id)]
+        [Effect::RemoveBreakpoint(gone.id)].into_iter().chain(self.watch_maps()).collect()
     }
 
     pub(super) fn on_breakpoint(&mut self, result: Result<Breakpoint, String>) -> Vec<Effect> {
         let new = match result {
-            Ok(new) => new,
+            Ok(mut new) => {
+                // 코드가 있는 줄로 밀렸으면 원본에서도 그 줄을 보여 준다.
+                if let (Some(Spot { url, .. }), Some((line, column))) =
+                    (new.bundled.clone(), new.landed.take())
+                    && let Some(script) = self.debugger.script_for(&url)
+                    && let Some(spot) = self.debugger.original(&script, line, column)
+                    && spot.url == new.url
+                {
+                    (new.line, new.column) = (spot.line, spot.column);
+                }
+                new
+            }
             Err(error) => {
                 self.error(format!("중단점을 걸지 못했습니다: {error}"));
                 return vec![];
@@ -660,13 +956,16 @@ impl App {
         all.push(new);
         all.sort_by_key(place);
         self.notice(text);
-        vec![]
+        self.watch_maps().into_iter().collect()
     }
 
     /// 다른 탭에 연결해도 같은 주소의 파일에서 멈추게 한다.
     pub(super) fn restore_breakpoints(&mut self) -> Vec<Effect> {
-        let mut effects: Vec<_> =
-            std::mem::take(&mut self.debugger.breakpoints).into_iter().map(Effect::SetBreakpoint).collect();
+        let breakpoints = std::mem::take(&mut self.debugger.breakpoints);
+        let mut effects = Vec::new();
+        if !breakpoints.is_empty() {
+            effects.push(Effect::Rebind { breakpoints, resume: None });
+        }
         if self.debugger.off {
             effects.push(Effect::EnableBreakpoints(false));
         }

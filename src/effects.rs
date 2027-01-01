@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::prelude::{BASE64_STANDARD, Engine};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -23,10 +24,12 @@ use crate::app::panels::{
     Area, Resource, StorageItem, cookie_moved, cookie_text, parse_cookie, resources, sort_resources,
     storage_rows,
 };
+use crate::app::places::Place;
 use crate::app::popup::Body;
+use crate::app::sourcemap::{SourceMap, join_url};
 use crate::app::{Destination, Effect, ExportItem, Exported, Msg, Outcome};
 use crate::cdp::browser::{Browser, Target};
-use crate::cdp::client::CdpError;
+use crate::cdp::client::{CdpError, CdpEvent};
 use crate::cdp::tab::{DOMAINS, FrameNo, Tab, tagged};
 use crate::shell::run::{SHELL_TIMEOUT, Shell, expand};
 use crate::text::origin;
@@ -34,6 +37,13 @@ use crate::text::origin;
 pub type CopyFn = Box<dyn FnMut(String) -> Result<(), String> + Send>;
 
 const MAX_HITS: u64 = 1000;
+
+const INSTRUMENTATION: &str = "beforeScriptWithSourceMapExecution";
+
+/// 이보다 오래 걸리면 소스맵 없이 간다. 중단점을 걸려고 페이지를 세워 두었을 수 있다.
+const MAP_TIMEOUT: Duration = Duration::from_secs(10);
+
+const MAX_MAP: usize = 100 << 20;
 
 /// 노드는 HTML로, 나머지는 JSON으로 바꾼다. JSON에 없는 BigInt, Map, Set과 순환 참조도 다룬다.
 const SERIALIZE: &str = r#"function () {
@@ -100,6 +110,8 @@ pub struct Runner {
     reporter: Reporter,
     client: Arc<Mutex<Option<Tab>>>,
     attaching: Option<JoinHandle<()>>,
+    /// 소스맵은 몇 개씩만 받는다.
+    maps: Arc<Semaphore>,
     running: Option<Running>,
 }
 
@@ -120,6 +132,7 @@ impl Runner {
             reporter: Reporter { conn: 0, tx },
             client: Arc::default(),
             attaching: None,
+            maps: Arc::new(Semaphore::new(4)),
             running: None,
         }
     }
@@ -277,13 +290,20 @@ impl Runner {
                     }
                 });
             }
-            Effect::Eval { source, frame } => {
+            Effect::Complete { serial, base, place } => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    let names = names(&client, base.as_deref(), &place).await;
+                    reporter.send(Outcome::Completions { serial, base, names });
+                });
+            }
+            Effect::Eval { source, place } => {
                 let (client, shell) = (self.client(), self.shell.clone());
                 let in_page = Arc::new(AtomicBool::new(false));
                 let started = in_page.clone();
                 let task = tokio::spawn(async move {
                     reporter
-                        .send(Outcome::Evaluated(evaluate(client, &shell, &source, frame, &started).await));
+                        .send(Outcome::Evaluated(evaluate(client, &shell, &source, place, &started).await));
                 });
                 self.running =
                     Some(Running { task, cancelled: |reason| Outcome::Evaluated(Err(reason)), in_page });
@@ -373,6 +393,42 @@ impl Runner {
                 tokio::spawn(async move {
                     reporter.send(Outcome::Breakpoint(set_breakpoint(client, wanted).await));
                 });
+            }
+            Effect::Rebind { breakpoints, resume } => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    let mut done = Vec::new();
+                    for breakpoint in breakpoints {
+                        // 실패한 것도 목록에는 남긴다.
+                        let kept = Breakpoint { id: format!("? {}", breakpoint.url), ..breakpoint.clone() };
+                        done.push(set_breakpoint(client.clone(), breakpoint).await.unwrap_or(kept));
+                    }
+                    reporter.send(Outcome::Rebound(done));
+                    if let (Some(tab), Some(session)) = (client, resume) {
+                        tab.call_in(session, "Debugger.resume", json!({}), |_| {});
+                    }
+                });
+            }
+            Effect::LoadMap { script, url, map } => {
+                let (client, turn) = (self.client(), self.maps.clone());
+                tokio::spawn(async move {
+                    let _turn = turn.acquire().await;
+                    let load = timeout(MAP_TIMEOUT, load_map(&client, &url, &map));
+                    let map = load.await.ok().flatten().map(Arc::new);
+                    reporter.send(Outcome::Map { script, map });
+                });
+            }
+            Effect::WaitForMaps(on) => {
+                let Some(tab) = self.client() else { return };
+                if on {
+                    let params = json!({ "instrumentation": INSTRUMENTATION });
+                    tab.set_all("maps", "Debugger.setInstrumentationBreakpoint", params);
+                } else {
+                    tab.keep("maps", None);
+                    // Chrome이 이 중단점에 붙이는 id는 늘 같다.
+                    let id = format!("8:{INSTRUMENTATION}");
+                    tab.call_all("Debugger.removeBreakpoint", json!({ "breakpointId": id }));
+                }
             }
             Effect::RemoveBreakpoint(id) => {
                 if let Some(tab) = self.client() {
@@ -553,6 +609,13 @@ async fn connect(browser: &Browser, target: &Target, reporter: &Reporter) -> any
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     client.watch_frames();
+    let tx = reporter.tx.clone();
+    client.call("Page.getFrameTree", json!({}), move |result| {
+        if let Ok(params) = result {
+            let event = CdpEvent { method: "Page.frames".into(), params };
+            let _ = tx.send(Msg::Cdp { conn, event });
+        }
+    });
     Ok(client)
 }
 
@@ -571,7 +634,7 @@ fn highlight(node: NodeId) -> Value {
 async fn search(client: Option<Tab>, query: &str) -> Result<Vec<NodeId>, CdpError> {
     let client = client.ok_or(CdpError::Closed)?;
     let mut found = Vec::new();
-    for frame in client.frames() {
+    for frame in client.documents() {
         // 검색 중에 문서를 다시 받으면 Chrome이 검색 결과를 버린다.
         let mut result = search_once(&client, frame, query).await;
         for _ in 0..3 {
@@ -607,7 +670,7 @@ async fn evaluate(
     client: Option<Tab>,
     shell: &Shell,
     source: &str,
-    frame: Option<String>,
+    place: Place,
     in_page: &AtomicBool,
 ) -> Result<ConsoleEntry, String> {
     let client = client.ok_or_else(|| CdpError::Closed.to_string())?;
@@ -621,20 +684,96 @@ async fn evaluate(
         }
     }
     in_page.store(true, Ordering::SeqCst);
-    let response = match frame {
-        Some(frame) => {
-            let params = json!({ "callFrameId": frame, "expression": expression, "generatePreview": true,
-                "includeCommandLineAPI": true });
-            client.send("Debugger.evaluateOnCallFrame", params).await
-        }
-        None => {
-            let params = json!({ "expression": expression, "replMode": true, "generatePreview": true,
-                "userGesture": true, "includeCommandLineAPI": true });
-            client.send("Runtime.evaluate", params).await
+    let params = json!({ "expression": expression, "generatePreview": true, "includeCommandLineAPI": true });
+    let response = match place {
+        Place::CallFrame { .. } => run_in(&client, &place, params).await,
+        _ => {
+            let mut params = params;
+            params["replMode"] = true.into();
+            params["userGesture"] = true.into();
+            run_in(&client, &place, params).await
         }
     };
     let response = response.map_err(|e| e.to_string())?;
     Ok(entry_from_evaluate(&response))
+}
+
+/// 고른 곳에서 식을 실행한다.
+async fn run_in(tab: &Tab, place: &Place, mut params: Value) -> Result<Value, CdpError> {
+    match place {
+        Place::Top => tab.send("Runtime.evaluate", params).await,
+        Place::Context { session, id } => {
+            params["contextId"] = (*id).into();
+            tab.send_in(*session, "Runtime.evaluate", params).await
+        }
+        Place::CallFrame { id, .. } => {
+            params["callFrameId"] = id.as_str().into();
+            tab.send("Debugger.evaluateOnCallFrame", params).await
+        }
+    }
+}
+
+/// 객체의 속성 이름과, 몇 번째 프로토타입의 것인지. 배열의 번호는 뺀다.
+const NAMES: &str = r#"function () {
+    const out = [];
+    for (let o = this, depth = 0; o && depth < 20 && out.length < 5000; o = Object.getPrototypeOf(o), depth++) {
+        const indexed = depth === 0 && (Array.isArray(o) || ArrayBuffer.isView(o) || o instanceof String);
+        const last = Object.getPrototypeOf(o) === null && depth > 0;
+        for (const name of indexed ? ["length"] : Object.getOwnPropertyNames(o))
+            out.push([name, last ? 20 : depth]);
+    }
+    return out;
+}"#;
+
+/// 자동 완성에 쓸 이름. 부작용이 있거나 오래 걸리는 식이면 비운다.
+/// 페이지를 불러오는 중이라 받지 못했으면 `None`.
+async fn names(client: &Option<Tab>, base: Option<&str>, place: &Place) -> Option<Vec<(String, usize)>> {
+    let tab = client.as_ref()?;
+    let find = async {
+        let mut found = Vec::new();
+        let expression = match base {
+            Some(base) => format!("(v => v == null ? undefined : Object(v))(\n{base}\n)"),
+            None => "globalThis".into(),
+        };
+        if base.is_none() {
+            match place {
+                Place::CallFrame { scopes, .. } => {
+                    for scope in scopes {
+                        let params = json!({ "objectId": scope, "ownProperties": true });
+                        let reply = tab.send("Runtime.getProperties", params).await.unwrap_or_default();
+                        found.extend(properties(&reply).into_iter().map(|p| (p.name, 0)));
+                    }
+                }
+                _ => {
+                    let (session, params) = match place {
+                        Place::Context { session, id } => (*session, json!({ "executionContextId": id })),
+                        _ => (0, json!({})),
+                    };
+                    let reply = tab.send_in(session, "Runtime.globalLexicalScopeNames", params).await;
+                    let reply = reply.unwrap_or_default();
+                    let names = reply["names"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    found.extend(names.map(|n| (n.to_string(), 0)));
+                }
+            }
+        }
+        let params =
+            json!({ "expression": expression, "throwOnSideEffect": true, "silent": true, "timeout": 300 });
+        let reply = run_in(tab, place, params).await.ok()?;
+        if let Some(object) =
+            reply["result"]["objectId"].as_str().filter(|_| reply["exceptionDetails"].is_null())
+        {
+            let params = json!({ "objectId": object, "functionDeclaration": NAMES, "returnByValue": true,
+                "throwOnSideEffect": true, "silent": true });
+            let reply = tab.send("Runtime.callFunctionOn", params).await.ok()?;
+            let list = reply["result"]["value"].as_array().into_iter().flatten();
+            let pair = |v: &Value| Some((v[0].as_str()?.to_string(), v[1].as_u64()? as usize + 1));
+            found.extend(list.filter_map(pair));
+            // 동시에 받고 있는 다른 이름의 객체까지 놓지 않는다.
+            tab.call("Runtime.releaseObject", json!({ "objectId": object }), |_| {});
+        }
+        Some(found)
+    };
+    timeout(Duration::from_secs(1), find).await.ok()?
 }
 
 async fn send(client: &Option<Tab>, method: &str, params: Value) -> Result<Value, CdpError> {
@@ -686,7 +825,7 @@ async fn add_rule(client: &Option<Tab>, frame: &str, selector: &str) -> Result<(
 async fn load_sources(client: Option<Tab>) -> Result<Vec<Resource>, String> {
     let tab = client.ok_or_else(|| CdpError::Closed.to_string())?;
     let mut trees = Vec::new();
-    for frame in tab.frames() {
+    for frame in tab.documents() {
         match tab.send_in(frame, "Page.getResourceTree", json!({})).await {
             Ok(tree) => trees.push((frame, tree)),
             Err(error) if frame == 0 => return Err(error.to_string()),
@@ -705,9 +844,71 @@ async fn load_sources(client: Option<Tab>) -> Result<Vec<Resource>, String> {
     Ok(all)
 }
 
+/// 페이지의 로그인과 CORS에 걸리지 않게 브라우저를 거쳐 받는다. Network 목록에는 나오지 않는다.
+async fn fetch(client: &Option<Tab>, url: &str) -> Option<Vec<u8>> {
+    let tab = client.as_ref()?;
+    let info = tab.send_in(0, "Target.getTargetInfo", json!({})).await.ok()?;
+    let params = json!({ "frameId": info["targetInfo"]["targetId"], "url": url,
+        "options": { "disableCache": false, "includeCredentials": true } });
+    let reply = tab.send_in(0, "Network.loadNetworkResource", params).await.ok()?;
+    let handle = json!({ "handle": reply["resource"]["stream"].as_str()? });
+    let mut bytes = Vec::new();
+    loop {
+        let Ok(chunk) = tab.send_in(0, "IO.read", handle.clone()).await else { break };
+        bytes.extend(decode_body(&chunk, "data").ok()?.bytes);
+        if chunk["eof"] == true || bytes.len() > MAX_MAP {
+            break;
+        }
+    }
+    let _ = tab.send_in(0, "IO.close", handle).await;
+    (bytes.len() <= MAX_MAP).then_some(bytes)
+}
+
+async fn load_map(client: &Option<Tab>, script: &str, map: &str) -> Option<SourceMap> {
+    let (bytes, base) = match map.strip_prefix("data:") {
+        Some(data) => {
+            let (kind, data) = data.split_once(',')?;
+            let bytes = match kind.ends_with(";base64") {
+                true => BASE64_STANDARD.decode(data).ok()?,
+                false => percent_decode(data),
+            };
+            (bytes, script.to_string())
+        }
+        None => {
+            let url = join_url(script, map);
+            (fetch(client, &url).await?, url)
+        }
+    };
+    // 큰 소스맵을 읽는 동안 다른 일이 멈추지 않게 한다.
+    let parse = move || SourceMap::parse(&String::from_utf8_lossy(&bytes), &base);
+    tokio::task::spawn_blocking(parse).await.ok().flatten()
+}
+
+fn percent_decode(text: &str) -> Vec<u8> {
+    let (mut out, mut rest) = (Vec::with_capacity(text.len()), text.as_bytes());
+    while let [first, tail @ ..] = rest {
+        let hex = tail.get(..2).filter(|_| *first == b'%').and_then(|h| std::str::from_utf8(h).ok());
+        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(byte) => {
+                out.push(byte);
+                rest = &tail[2..];
+            }
+            None => {
+                out.push(*first);
+                rest = tail;
+            }
+        }
+    }
+    out
+}
+
 async fn set_breakpoint(client: Option<Tab>, wanted: Breakpoint) -> Result<Breakpoint, String> {
     let tab = client.ok_or_else(|| CdpError::Closed.to_string())?;
-    let params = json!({ "url": wanted.url, "lineNumber": wanted.line, "columnNumber": wanted.column,
+    let (url, line, column) = match &wanted.bundled {
+        Some(spot) => (spot.url.as_str(), spot.line, spot.column),
+        None => (wanted.url.as_str(), wanted.line, wanted.column),
+    };
+    let params = json!({ "url": url, "lineNumber": line, "columnNumber": column,
         "condition": wanted.condition });
     let mut replies = tab.send_all("Debugger.setBreakpointByUrl", params.clone()).await.into_iter();
     let main = replies.next().unwrap_or(Err(CdpError::Closed)).map_err(|e| e.to_string())?;
@@ -718,8 +919,13 @@ async fn set_breakpoint(client: Option<Tab>, wanted: Breakpoint) -> Result<Break
         Some((place["lineNumber"].as_u64()? as usize, place["columnNumber"].as_u64()? as usize))
     };
     let found = place(&main).or_else(|| replies.filter_map(Result::ok).find_map(|r| place(&r)));
-    let (line, column) = found.unwrap_or((wanted.line, wanted.column));
-    Ok(Breakpoint { id, line, column, bound: found.is_some(), ..wanted })
+    let mut set = Breakpoint { id, bound: found.is_some(), ..wanted };
+    match (found, &set.bundled) {
+        (Some(_), Some(_)) => set.landed = found,
+        (Some(place), None) => (set.line, set.column) = place,
+        _ => {}
+    }
+    Ok(set)
 }
 
 /// 가로챈 요청에 보낼 명령.
@@ -870,6 +1076,11 @@ async fn resolve(client: Option<Tab>, shell: &Shell, item: ExportItem) -> Result
             let result = call("Network.getResponseBody", json!({ "requestId": id })).await;
             let result = result.map_err(|e| format!("본문을 가져오지 못했습니다: {e}"))?;
             Ok(decode_body(&result, "body")?.bytes)
+        }
+        ExportItem::Original { text: Some(text), .. } => Ok(text.as_bytes().into()),
+        ExportItem::Original { url, .. } => {
+            let text = timeout(MAP_TIMEOUT, fetch(&client, &url)).await.ok().flatten();
+            Ok(text.ok_or("소스맵에 원본의 내용이 없고, 원본의 주소에서도 받지 못했습니다")?)
         }
         ExportItem::Resource { edited: Some(text), .. } => Ok(text.into()),
         ExportItem::Resource { resource, script, sheet, request, .. } => {

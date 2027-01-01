@@ -8,6 +8,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::code::Code;
+use crate::app::complete::SHOWN;
 use crate::app::console::{self, ConsoleEntry, Level};
 use crate::app::debug::{Breakpoint, DebugRow};
 use crate::app::dom::{Fold, Row};
@@ -48,7 +49,12 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     if let Some(editor) = app.editor() {
         let (row, column) = editor.cursor;
-        f.render_widget(editor_status(app, area.width.into()), line(last));
+        let (status, command) = editor_status(app, area.width.into());
+        f.render_widget(status, line(last));
+        if let Some(x) = command {
+            f.set_cursor_position(Position::new(x, last));
+            return;
+        }
         let y = (row - editor.top + 1).min(usize::from(last)) as u16;
         f.set_cursor_position(Position::new((column as u16).min(area.width - 1), y));
         return;
@@ -59,6 +65,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
     let (prompt, cursor) = prompt(app, area.width.into());
     f.render_widget(prompt, line(last));
+    completions(f, app, last);
     f.set_cursor_position(Position::new(cursor.min(area.width - 1), last));
     if last > 1 && !app.status.is_empty() {
         f.render_widget(
@@ -104,6 +111,7 @@ fn header(app: &App, width: usize) -> Line<'static> {
             (format!("{}  {place}", file_name(&code.url)), Style::new().yellow())
         }
         (Some(Popup::Debug { .. }), _) => ("디버거  Esc 닫기".into(), Style::new().yellow()),
+        (Some(Popup::Places { .. }), _) => ("JS를 실행할 곳  Esc 닫기".into(), Style::new().yellow()),
         (Some(Popup::Rules { .. }), _) => ("가로채기 규칙  Esc 닫기".into(), Style::new().yellow()),
         (None, Some(target)) => (readable_url(&target.url), Style::new().cyan()),
         (None, None) => ("연결 안 됨".into(), Style::new().red()),
@@ -156,13 +164,14 @@ fn hint(app: &App) -> &'static str {
         }
         (Some(Popup::Code(_)), _) => "b 중단점  B 조건  e 고치기  s 중단점 목록  / 검색  Esc 닫기",
         (Some(Popup::Debug { .. }), _) => "Enter 펼치기·이동  dd 중단점 삭제  c 계속  J 다음 줄  s 코드로",
+        (Some(Popup::Places { .. }), _) => "Enter 고르기  Esc 닫기",
         (Some(Popup::Rules { .. }), _) => "Enter 고치기  a 추가  Space 켜고 끄기  dd 삭제  Esc 닫기",
         (Some(Popup::Request { .. }), _) => "j/k 이동  e 응답 고치기  b 멈추기  x 막기  yy 복사  Esc 닫기",
         (Some(Popup::Output { .. }), _) => "j/k 이동  / 검색  yy 복사  Esc 닫기",
         (Some(Popup::Tabs { .. }), _) => "",
         (None, _) if app.target.is_none() => ":tabs 탭 고르기  ? 도움말",
         (None, View::Elements) => "s 스타일  e HTML 고치기  v 전체 보기  dd 삭제  u 되돌리기  ? 도움말",
-        (None, View::Console) => "i JS 입력  Enter 전체 보기  f 필터  yy 복사  ? 도움말",
+        (None, View::Console) => "i JS 입력  Enter 전체 보기  f 필터  s 실행할 곳  yy 복사  ? 도움말",
         (None, View::Network) => "Enter 상세  e 응답 고치기  b 멈추기  x 막기  s 규칙  f 필터  ? 도움말",
         (None, View::Sources) => "Enter 열기  e 고치기  s 디버거  / 검색  yy 복사  ? 도움말",
         (None, View::Application) => "Enter 값 보기  e 고치기  a 추가  dd 삭제  ? 도움말",
@@ -170,17 +179,58 @@ fn hint(app: &App) -> &'static str {
     }
 }
 
-fn editor_status(app: &App, width: usize) -> Line<'static> {
-    let mut spans = vec![Span::styled(" EDIT ", Style::new().reversed().bold()), Span::raw(" ")];
-    spans.push(match app.status.is_empty() {
-        true => "Ctrl-s 적용  Esc 취소".dim(),
-        false => Span::styled(fit(&app.status, width.saturating_sub(7)), status_style(app)),
-    });
-    Line::from(spans)
+/// 편집기의 아래쪽 줄과, `:`이나 `/`를 입력하는 중이면 커서의 열.
+fn editor_status(app: &App, width: usize) -> (Line<'static>, Option<u16>) {
+    let Some(vim) = app.vim() else { return (Line::default(), None) };
+    if let Some((sign, command)) = &vim.command {
+        let text = fit(&clean(command.text()), width.saturating_sub(2));
+        let cursor = 1 + clean(&command.text()[..command.cursor()]).width();
+        return (Line::from(format!("{sign}{text}")), Some(cursor.min(width.saturating_sub(1)) as u16));
+    }
+    let (name, hint) = match vim.inserting {
+        true => (" INSERT ", "Esc 노멀 모드  Ctrl-s 적용"),
+        false => (" NORMAL ", "i 입력  :w 적용  :q 닫기  :q! 버리고 닫기  u 되돌리기"),
+    };
+    let spans = vec![
+        Span::styled(name, Style::new().reversed().bold()),
+        Span::raw(" "),
+        match app.status.is_empty() {
+            true => hint.dim(),
+            false => Span::styled(fit(&app.status, width.saturating_sub(18)), status_style(app)),
+        },
+    ];
+    (split(spans, Span::raw(vim.pending()), width), None)
 }
 
 fn status_style(app: &App) -> Style {
     if app.status_is_error { Style::new().red() } else { Style::new().green() }
+}
+
+/// 입력 줄 바로 위, 바꿀 글자에 맞춰 뜨는 작은 목록.
+fn completions(f: &mut Frame, app: &App, bottom: u16) {
+    let Some(shown) = app.completion() else { return };
+    let area = f.area();
+    let height = shown.items.len().min(SHOWN).min(usize::from(bottom.saturating_sub(1)));
+    if height == 0 || area.width < 12 {
+        return;
+    }
+    let top = (shown.at + 1).saturating_sub(height);
+    let rows = &shown.items[top..top + height];
+    let width = rows.iter().map(|r| r.width()).max().unwrap_or(0).min(40) + 2;
+    let width = (width as u16).min(area.width);
+    let (_, cursor) = prompt(app, area.width.into());
+    let typed = app.prompt.text()[shown.start..app.prompt.cursor()].width() as u16;
+    let x = cursor.saturating_sub(typed + 1).min(area.width - width);
+    for (n, item) in rows.iter().enumerate() {
+        let style = match top + n == shown.at {
+            true => Style::new().black().on_cyan(),
+            false => Style::new().white().on_dark_gray(),
+        };
+        let text = fit(item, usize::from(width) - 2);
+        let text = format!(" {text}{} ", " ".repeat(usize::from(width) - 2 - text.width()));
+        let y = bottom - (height - n) as u16;
+        f.render_widget(Line::styled(text, style), Rect { x, y, width, height: 1 });
+    }
 }
 
 /// 입력 줄과 커서의 열. 커서가 보이도록 앞부분을 잘라 낸다.
@@ -191,6 +241,9 @@ fn prompt(app: &App, width: usize) -> (Line<'static>, u16) {
         Mode::Edit => (app.edit_name(), " "),
         _ => (" COMMAND ", " :"),
     };
+    // 페이지가 아닌 곳에서 실행할 때는 어디인지 늘 보여 준다.
+    let place = app.place_name().filter(|_| app.mode == Mode::Insert);
+    let sign = place.map_or(sign.to_string(), |p| format!(" {}{sign}", fit(&p, width / 3)));
     let start = name.width() + sign.width();
     let (before, after) = app.prompt.text().split_at(app.prompt.cursor());
     let mut before = clean(before);
@@ -235,6 +288,13 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         Some(Popup::Code(_) | Popup::Debug { .. }) if app.code().is_some() => {
             return app.code().map(|c| code(app, c, height)).unwrap_or_default();
         }
+        Some(Popup::Places { cursor }) => {
+            let top = (cursor + 1).saturating_sub(height);
+            let row = |(n, (_, name)): (usize, (_, String))| {
+                selectable(vec![Span::raw(fit(&name, width.saturating_sub(2)))], n == *cursor)
+            };
+            return app.spots().into_iter().enumerate().skip(top).take(height).map(row).collect();
+        }
         Some(Popup::Rules { cursor, top }) => return rules(app, *cursor, *top, width, height),
         Some(Popup::Styles { .. } | Popup::Code(_) | Popup::Debug { .. }) | None => {}
     }
@@ -258,7 +318,7 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
             let visible = app.visible(View::Console);
             let entries =
                 visible.iter().skip(offset).take(height).filter_map(|n| app.console.get(*n)).enumerate();
-            entries.map(|(n, e)| numbered(n, log_entry(e, width))).collect()
+            entries.map(|(n, e)| numbered(n, log_entry(e, &app.log_source(e), width))).collect()
         }
         View::Network => {
             let visible = app.visible(View::Network);
@@ -498,9 +558,14 @@ fn rules(app: &App, cursor: usize, top: usize, width: usize, height: usize) -> V
 
 fn resource(app: &App, r: &Resource, page: &str, width: usize) -> Vec<Span<'static>> {
     let (kind, color) = match r.kind.as_str() {
-        "Script" => ("JS", Color::Yellow),
-        "Stylesheet" => ("CSS", Color::Blue),
-        _ => ("HTML", Color::Magenta),
+        "Script" => ("JS".to_string(), Color::Yellow),
+        "Stylesheet" => ("CSS".into(), Color::Blue),
+        "Source" => {
+            let name = r.url.split(['?', '#']).next().unwrap_or_default().rsplit('/').next();
+            let extension = name.and_then(|n| n.rsplit_once('.')).map_or("원본", |(_, e)| e);
+            (fit(&extension.to_uppercase(), 4), Color::Green)
+        }
+        _ => ("HTML".into(), Color::Magenta),
     };
     let size = if r.size > 0 { human_size(r.size) } else { "-".into() };
     let mut note = Vec::new();
@@ -514,7 +579,7 @@ fn resource(app: &App, r: &Resource, page: &str, width: usize) -> Vec<Span<'stat
     let note = note.join("  ");
     let room = width.saturating_sub(17 + note.width());
     let spans = vec![
-        Span::styled(format!("{kind:<5}"), color),
+        Span::styled(format!("{kind}{}", " ".repeat(5usize.saturating_sub(kind.width()))), color),
         format!("{size:>9}  ").dim(),
         Span::raw(short_url(&r.url, page, room)),
     ];
@@ -611,7 +676,7 @@ fn open_tag_end(label: &str) -> usize {
     end.map_or(label.len(), |n| n + 1)
 }
 
-fn log_entry(entry: &ConsoleEntry, width: usize) -> Vec<Span<'static>> {
+fn log_entry(entry: &ConsoleEntry, source: &str, width: usize) -> Vec<Span<'static>> {
     let (mark, style) = match entry.level {
         Level::Log => ("  ", Style::new()),
         Level::Info => ("I ", Style::new().blue()),
@@ -621,7 +686,7 @@ fn log_entry(entry: &ConsoleEntry, width: usize) -> Vec<Span<'static>> {
         Level::Input => ("› ", Style::new().cyan()),
         Level::Output => ("‹ ", Style::new()),
     };
-    let source = fit(&entry.source, width / 3);
+    let source = fit(source, width / 3);
     let room = width.saturating_sub(2 + source.width() + 1);
     let text = fit(&entry.text, room);
     let gap = " ".repeat(room.saturating_sub(text.width()) + 1);
@@ -828,12 +893,40 @@ mod tests {
         done(&mut app, Outcome::Html { node: 1, result: Ok(html) });
         let (lines, cursor) = render(&app, 80, 24);
         assert_eq!((lines[1].as_str(), lines[2].len(), lines[3].len()), ("<p>  한글�</p>", 79, 21));
-        assert!(lines[4] == "끝" && lines[23].starts_with(" EDIT  Ctrl-s"), "{lines:?}");
+        assert!(lines[4] == "끝" && lines[23].starts_with(" NORMAL  i 입력"), "{lines:?}");
         assert_eq!(cursor, Some(Position::new(0, 1)));
+        keys(&mut app, ":q");
+        let (lines, cursor) = render(&app, 80, 24);
+        assert_eq!((lines[23].as_str(), cursor), (":q", Some(Position::new(2, 23))));
+        app.update(Msg::Key { key: KeyEvent::from(KeyCode::Esc), burst: false });
+        keys(&mut app, "d");
+        assert!(screen(&app)[23].ends_with(" d"));
+        app.update(Msg::Key { key: KeyEvent::from(KeyCode::Esc), burst: false });
+        keys(&mut app, "i");
+        assert!(screen(&app)[23].starts_with(" INSERT  Esc"));
         for _ in 0..40 {
             keys(&mut app, "\n");
         }
         assert_eq!(render(&app, 80, 24).1, Some(Position::new(0, 22)));
+    }
+
+    #[test]
+    fn draws_completions_next_to_the_text() {
+        let mut app = open(vec![]);
+        keys(&mut app, "2ix = do");
+        let names = ["document", "dog", "do1", "do2", "do3", "do4", "do5", "do6"].map(|n| (n.to_string(), 0));
+        done(&mut app, Outcome::Completions { serial: 1, base: None, names: Some(names.to_vec()) });
+        let lines = screen(&app);
+        let column = lines[23].chars().position(|c| c == 'd').unwrap();
+        for (row, name) in [(17, "document"), (18, "do1"), (22, "do5")] {
+            let shown: String = lines[row].chars().skip(column).collect();
+            assert!(shown.starts_with(name), "{row} {lines:?}");
+        }
+        assert!(!lines.iter().any(|l| l.contains("do6") || l.contains("dog")), "only six at a time");
+        for (width, height) in [(1, 1), (12, 3), (20, 4), (80, 2)] {
+            app.update(Msg::Resize(width, height));
+            render(&app, width, height);
+        }
     }
 
     #[test]

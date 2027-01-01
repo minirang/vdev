@@ -46,6 +46,12 @@ pub enum Action {
     Bottom,
     HalfDown,
     HalfUp,
+    PageDown,
+    PageUp,
+    /// 커서가 있는 줄을 화면의 가운데, 위, 아래로.
+    Center,
+    ToTop,
+    ToBottom,
     Left,
     Right,
     Open,
@@ -125,8 +131,8 @@ impl Keys {
             KeyCode::Up => return Some(Action::Up),
             KeyCode::Left => return Some(Action::Left),
             KeyCode::Right => return Some(Action::Right),
-            KeyCode::PageDown => return Some(Action::HalfDown),
-            KeyCode::PageUp => return Some(Action::HalfUp),
+            KeyCode::PageDown => return Some(Action::PageDown),
+            KeyCode::PageUp => return Some(Action::PageUp),
             KeyCode::Home => return Some(Action::Top),
             KeyCode::End => return Some(Action::Bottom),
             KeyCode::F(8) => return Some(Action::Continue),
@@ -143,6 +149,8 @@ impl Keys {
                 'c' => Some(Action::Interrupt),
                 'd' => Some(Action::HalfDown),
                 'u' => Some(Action::HalfUp),
+                'f' => Some(Action::PageDown),
+                'b' => Some(Action::PageUp),
                 'r' => Some(Action::Redo),
                 'a' => Some(Action::Increase),
                 'x' => Some(Action::Decrease),
@@ -151,12 +159,17 @@ impl Keys {
         }
         match (pending, c) {
             (Some('g'), 'g') => Some(Action::Top),
+            (Some('g'), 't') => Some(Action::NextView),
+            (Some('g'), 'T') => Some(Action::PrevView),
+            (Some('z'), 'z') => Some(Action::Center),
+            (Some('z'), 't') => Some(Action::ToTop),
+            (Some('z'), 'b') => Some(Action::ToBottom),
             (Some('y'), 'y') => Some(Action::Yank),
             (Some('y'), 's') => Some(Action::YankSelector),
             (Some('y'), 'c') => Some(Action::YankCurl),
             (Some('d'), 'd') => Some(Action::Delete),
             (Some(_), _) => None,
-            (None, 'g' | 'y' | 'd') => {
+            (None, 'g' | 'y' | 'd' | 'z') => {
                 self.pending = Some(c);
                 None
             }
@@ -286,6 +299,7 @@ mod tests {
             [None, Some(Top), None, Some(Yank), None, Some(YankSelector), None, Some(YankCurl)]
         );
         assert_eq!(feed("ddy"), [None, Some(Delete), None]);
+        assert_eq!(feed("gtgTzz"), [None, Some(NextView), None, Some(PrevView), None, Some(Center)]);
         assert_eq!(feed("gxj"), [None, None, Some(Down)]);
         let mut keys = Keys::default();
         keys.feed(KeyEvent::from(KeyCode::Char('y')));

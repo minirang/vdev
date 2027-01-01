@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use ratatui::DefaultTerminal;
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
@@ -85,6 +86,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     std::thread::spawn(move || read_input(tx));
     let result = event_loop(&mut terminal, app, runner, effects, messages).await;
     set_bracketed_paste(false);
+    let _ = execute!(stdout(), SetCursorStyle::DefaultUserShape);
     ratatui::restore();
     result
 }
@@ -100,12 +102,19 @@ async fn event_loop(
     let size = terminal.size()?;
     app.update(Msg::Resize(size.width, size.height));
     let mut repaint = false;
+    let mut block = false;
     loop {
         execute!(stdout(), BeginSynchronizedUpdate)?;
         if repaint {
             terminal.clear()?;
         }
         repaint = ui::has_unstable_width(terminal.draw(|f| ui::draw(f, &app))?.buffer);
+        // Vim처럼 편집기의 노멀 모드에서는 커서가 네모다.
+        if block != app.vim().is_some_and(|v| !v.inserting && v.command.is_none()) {
+            block = !block;
+            let shape = if block { SetCursorStyle::SteadyBlock } else { SetCursorStyle::DefaultUserShape };
+            execute!(stdout(), shape)?;
+        }
         execute!(stdout(), EndSynchronizedUpdate)?;
         let mut next = messages.recv().await;
         // 이벤트가 몰려도 한 번만 그리되, 화면이 오래 멈추지는 않게 한다.
