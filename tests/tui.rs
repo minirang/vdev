@@ -162,7 +162,7 @@ async fn edits_a_page_from_the_keyboard() {
     tui.until("styles", |s| s.contains("color: red;"));
     tui.keys("jjj\r");
     tui.until("declaration", |s| s.contains(" STYLE  color: red"));
-    tui.keys("\x15color: blue\r");
+    tui.submit("\x15color: blue");
     tui.until("new color", |s| s.contains("color: blue;") && s.contains("고쳤습니다"));
     tui.keys(" ");
     tui.until("off", |s| s.contains("꺼짐"));
@@ -176,8 +176,36 @@ async fn edits_a_page_from_the_keyboard() {
     });
     tui.keys("\x13");
     tui.until("new node", |s| s.contains("<hr>") && s.contains("고쳤습니다"));
+    // 부하가 커서 앞의 키가 몰려 들어갔으면, 붙여넣기로 보고 잠시 되돌리기를 받지 않는다.
+    std::thread::sleep(Duration::from_millis(700));
     tui.keys("u");
     tui.until("undo", |s| !s.contains("<hr>") && s.contains("되돌렸습니다"));
+    tui.submit(":q");
+    assert!(tui.exit().success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn debugs_from_the_keyboard() {
+    let page = "<script>\nfunction tick(n) {\n  const next = n + 1;\n  return next;\n}\n\
+        setInterval(() => tick(41), 100)\n</script>";
+    let (_chrome, mut tui) = open(page).await;
+    tui.keys("4");
+    tui.until("files", |s| s.contains("HTML"));
+    tui.keys("\r");
+    tui.until("code", |s| s.contains("  3 │   const next"));
+    tui.keys("jjb");
+    let paused = |s: &str| s.contains("멈춤 ") && s.contains("n: 41") && s.contains("tick");
+    tui.until("pause", paused);
+    tui.keys("J");
+    tui.until("step", |s| s.contains("next: 42") && s.contains("n: 41"));
+    tui.keys("i");
+    tui.submit("next * 2");
+    tui.until("value", |s| s.contains("‹ 84"));
+    tui.keys("\x1b4");
+    tui.until("code again", paused);
+    tui.submit(":breakpoints off");
+    tui.keys("c");
+    tui.until("running", |s| !s.contains("멈춤 "));
     tui.submit(":q");
     assert!(tui.exit().success());
 }

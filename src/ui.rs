@@ -7,8 +7,11 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::app::code::Code;
 use crate::app::console::{self, ConsoleEntry, Level};
+use crate::app::debug::{Breakpoint, DebugRow};
 use crate::app::dom::{Fold, Row};
+use crate::app::intercept::{Reply, Rule};
 use crate::app::network::{self, RequestEntry, Status};
 use crate::app::panels::{MetricRow, Rating, Resource, StorageRow};
 use crate::app::popup::Popup;
@@ -35,7 +38,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         f.render_widget(row, Rect { width, ..line(y) });
     }
     if pane > 0 {
-        let rows = styles(app, usize::from(pane) - 2);
+        let inner = usize::from(pane) - 2;
+        let rows = if app.view == View::Sources { debug(app, inner) } else { styles(app, inner) };
         for y in 1..last {
             let mut row = rows.get(usize::from(y) - 1).cloned().unwrap_or_default();
             row.spans.insert(0, "│ ".dim());
@@ -95,9 +99,21 @@ fn header(app: &App, width: usize) -> Line<'static> {
             let place = format!("{}/{}", cursor + 1, app.styles_all.len());
             (format!("Styles  Esc 닫기  {place}"), Style::new().yellow())
         }
+        (Some(Popup::Code(code)), _) => {
+            let place = format!("{}/{}줄", code.place().0 + 1, code.rows.last().map_or(1, |r| r.line + 1));
+            (format!("{}  {place}", file_name(&code.url)), Style::new().yellow())
+        }
+        (Some(Popup::Debug { .. }), _) => ("디버거  Esc 닫기".into(), Style::new().yellow()),
+        (Some(Popup::Rules { .. }), _) => ("가로채기 규칙  Esc 닫기".into(), Style::new().yellow()),
         (None, Some(target)) => (readable_url(&target.url), Style::new().cyan()),
         (None, None) => ("연결 안 됨".into(), Style::new().red()),
     };
+    let badges = app.badges();
+    if !badges.is_empty() {
+        let used: usize = spans.iter().map(|s| s.content.width()).sum();
+        let text = fit(&badges.join(" · "), width.saturating_sub(used + 1));
+        spans.extend([text.red().bold(), Span::raw("  ")]);
+    }
     split(spans, Span::styled(right, style), width)
 }
 
@@ -135,13 +151,20 @@ fn hint(app: &App) -> &'static str {
         (Some(Popup::Styles { .. }), _) => {
             "Enter 고치기  a 추가  o 새 규칙  Space 끄기  dd 삭제  Ctrl-a/x 숫자±"
         }
-        (Some(Popup::Request { .. } | Popup::Output { .. }), _) => "j/k 이동  / 검색  yy 복사  Esc 닫기",
+        (Some(Popup::Code(_)), _) if app.debugger.paused().is_some() => {
+            "c 계속  J 다음 줄  L 안으로  H 밖으로  s 변수  i 콘솔  b 중단점"
+        }
+        (Some(Popup::Code(_)), _) => "b 중단점  B 조건  e 고치기  s 중단점 목록  / 검색  Esc 닫기",
+        (Some(Popup::Debug { .. }), _) => "Enter 펼치기·이동  dd 중단점 삭제  c 계속  J 다음 줄  s 코드로",
+        (Some(Popup::Rules { .. }), _) => "Enter 고치기  a 추가  Space 켜고 끄기  dd 삭제  Esc 닫기",
+        (Some(Popup::Request { .. }), _) => "j/k 이동  e 응답 고치기  b 멈추기  x 막기  yy 복사  Esc 닫기",
+        (Some(Popup::Output { .. }), _) => "j/k 이동  / 검색  yy 복사  Esc 닫기",
         (Some(Popup::Tabs { .. }), _) => "",
         (None, _) if app.target.is_none() => ":tabs 탭 고르기  ? 도움말",
         (None, View::Elements) => "s 스타일  e HTML 고치기  v 전체 보기  dd 삭제  u 되돌리기  ? 도움말",
         (None, View::Console) => "i JS 입력  Enter 전체 보기  f 필터  yy 복사  ? 도움말",
-        (None, View::Network) => "Enter 상세  f 필터  yc curl 복사  r 새로고침  ? 도움말",
-        (None, View::Sources) => "Enter 내용 보기  / 검색  yy 복사  ? 도움말",
+        (None, View::Network) => "Enter 상세  e 응답 고치기  b 멈추기  x 막기  s 규칙  f 필터  ? 도움말",
+        (None, View::Sources) => "Enter 열기  e 고치기  s 디버거  / 검색  yy 복사  ? 도움말",
         (None, View::Application) => "Enter 값 보기  e 고치기  a 추가  dd 삭제  ? 도움말",
         (None, View::Performance) => "r 새로고침  ? 도움말",
     }
@@ -208,7 +231,12 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
             return pager.lines.iter().enumerate().skip(pager.scroll).take(height).map(row).collect();
         }
         Some(Popup::Styles { .. }) if app.pane_width().is_none() => return styles(app, width),
-        Some(Popup::Styles { .. }) | None => {}
+        Some(Popup::Debug { .. }) if app.pane_width().is_none() => return debug(app, width),
+        Some(Popup::Code(_) | Popup::Debug { .. }) if app.code().is_some() => {
+            return app.code().map(|c| code(app, c, height)).unwrap_or_default();
+        }
+        Some(Popup::Rules { cursor, top }) => return rules(app, *cursor, *top, width, height),
+        Some(Popup::Styles { .. } | Popup::Code(_) | Popup::Debug { .. }) | None => {}
     }
 
     let (cursor, offset) = (app.cursor(), app.offset());
@@ -243,11 +271,12 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
             let page = app.target.as_ref().map_or("", |t| origin(&t.url));
             let row = |r: &RequestEntry| {
                 if !wide {
-                    return request(r, page, width);
+                    return request(app, r, page, width);
                 }
                 let bar = waterfall(r, start, end);
                 let mut spans =
-                    split(request(r, page, width - WATERFALL - 1), Span::raw(""), width - WATERFALL).spans;
+                    split(request(app, r, page, width - WATERFALL - 1), Span::raw(""), width - WATERFALL)
+                        .spans;
                 spans.push(bar);
                 spans
             };
@@ -256,7 +285,7 @@ fn body(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         View::Sources => {
             let page = app.target.as_ref().map_or("", |t| origin(&t.url));
             let rows = app.sources.iter().skip(offset).take(height).enumerate();
-            rows.map(|(n, r)| numbered(n, resource(r, page, width))).collect()
+            rows.map(|(n, r)| numbered(n, resource(app, r, page, width))).collect()
         }
         View::Application => {
             let rows = app.storage.iter().skip(offset).take(height).enumerate();
@@ -359,18 +388,137 @@ fn styles(app: &App, width: usize) -> Vec<Line<'static>> {
     .collect()
 }
 
-fn resource(r: &Resource, page: &str, width: usize) -> Vec<Span<'static>> {
+/// 주소의 마지막 부분.
+fn file_name(url: &str) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path.rsplit('/').find(|s| !s.is_empty()).map_or("(주소 없는 코드)".into(), readable_url)
+}
+
+/// 줄 번호, 중단점, 멈춘 자리와 함께 코드를 그린다.
+fn code(app: &App, code: &Code, height: usize) -> Vec<Line<'static>> {
+    let digits = code.digits();
+    let focused = matches!(app.popup, Some(Popup::Code(_)));
+    let here: Vec<&Breakpoint> = app.debugger.breakpoints.iter().filter(|b| b.url == code.url).collect();
+    let paused = app.paused_in(code);
+    let rows = code.rows.iter().enumerate().skip(code.top).take(height);
+    rows.map(|(n, row)| {
+        let breakpoint = here.iter().find(|b| code.holds(n, b.line, b.column));
+        let mark = match breakpoint {
+            _ if row.column > 0 && breakpoint.is_none() => Span::raw(" "),
+            Some(b) if app.debugger.off => {
+                if b.bound {
+                    "○".dim()
+                } else {
+                    " ".into()
+                }
+            }
+            Some(b) if !b.bound => "○".red(),
+            Some(b) if !b.condition.is_empty() => "◆".yellow(),
+            Some(_) => "●".red(),
+            None => Span::raw(" "),
+        };
+        let number = if row.column == 0 { (row.line + 1).to_string() } else { String::new() };
+        let stopped = paused.is_some_and(|(line, column)| code.holds(n, line, column));
+        let text = clean(&code.text[row.range.clone()]);
+        let text = if stopped { text.black().on_yellow() } else { Span::raw(text) };
+        let spans = vec![format!("{number:>digits$}").dim(), mark, "│ ".dim(), text];
+        selectable(spans, focused && n == code.cursor)
+    })
+    .collect()
+}
+
+/// 호출 스택, 변수, 중단점.
+fn debug(app: &App, width: usize) -> Vec<Line<'static>> {
+    let (cursor, top) = match app.popup {
+        Some(Popup::Debug { cursor, top }) => (Some(cursor), top),
+        _ => (None, 0),
+    };
+    let width = width.saturating_sub(2);
+    let current = app.debugger.paused().map_or(0, |p| p.at);
+    let row = |row: &DebugRow| match row {
+        DebugRow::Title(text) => vec![fit(text, width).bold()],
+        DebugRow::Frame(n) => {
+            let frame = &app.debugger.paused().expect("a frame row needs a pause").frames[*n];
+            let name = if *n == current { frame.name.clone().yellow() } else { frame.name.clone().into() };
+            let place = app.debugger.place(frame);
+            let name = Span::styled(fit(&name.content, width.saturating_sub(place.width() + 3)), name.style);
+            split(vec![Span::raw("  "), name], place.dim(), width).spans
+        }
+        DebugRow::Variable(n) => {
+            let variable = &app.debugger.variables[*n];
+            let mark = match (&variable.property.object, variable.open) {
+                (None, _) => "  ",
+                (_, false) => "▸ ",
+                (_, true) => "▾ ",
+            };
+            let indent = " ".repeat((variable.depth * 2).min(width / 2));
+            let name = fit(&variable.property.name, width / 2);
+            let room = width.saturating_sub(indent.len() + 4 + name.width());
+            let value = fit(&variable.property.value, room);
+            let colon = if value.is_empty() { "" } else { ": " };
+            vec![Span::raw(indent), mark.into(), name.cyan(), colon.into(), Span::raw(value)]
+        }
+        DebugRow::Breakpoint(n) => {
+            let b = &app.debugger.breakpoints[*n];
+            let text = format!("  {}:{}", file_name(&b.url), b.line + 1);
+            let condition = if b.bound { b.condition.clone() } else { "아직 없는 코드".into() };
+            split(vec![Span::raw(fit(&text, width))], condition.dim(), width).spans
+        }
+    };
+    let rows = app.debugger.rows();
+    let rows = rows.iter().enumerate().skip(top).take(app.page());
+    rows.map(|(n, r)| selectable(row(r), cursor == Some(n))).collect()
+}
+
+fn rules(app: &App, cursor: usize, top: usize, width: usize, height: usize) -> Vec<Line<'static>> {
+    if app.intercept.rules.is_empty() {
+        let hint = "  규칙이 없습니다. a로 추가하거나, Network에서 e 응답 고치기, b 멈추기, x 막기";
+        return vec![Line::from(fit(hint, width)).dim()];
+    }
+    let row = |rule: &Rule| {
+        let style = match rule.reply {
+            _ if !rule.on => Style::new().dim(),
+            Reply::Block => Style::new().red(),
+            Reply::Stop => Style::new().yellow(),
+            Reply::Answer(_) => Style::new().green(),
+        };
+        let note = match &rule.reply {
+            Reply::Answer(answer) if answer.file => "고친 파일".into(),
+            Reply::Answer(answer) => human_size(answer.body.len() as u64),
+            _ => String::new(),
+        };
+        let pattern = fit(&readable_url(&rule.pattern), width.saturating_sub(14 + note.width()));
+        let mark = if rule.on { "● " } else { "○ " };
+        let spans = vec![Span::styled(format!("{mark}{:<7}", rule.name()), style), Span::raw(pattern)];
+        split(spans, note.dim(), width.saturating_sub(2)).spans
+    };
+    let rows = app.intercept.rules.iter().enumerate().skip(top).take(height);
+    rows.map(|(n, r)| selectable(row(r), n == cursor)).collect()
+}
+
+fn resource(app: &App, r: &Resource, page: &str, width: usize) -> Vec<Span<'static>> {
     let (kind, color) = match r.kind.as_str() {
         "Script" => ("JS", Color::Yellow),
         "Stylesheet" => ("CSS", Color::Blue),
         _ => ("HTML", Color::Magenta),
     };
     let size = if r.size > 0 { human_size(r.size) } else { "-".into() };
-    vec![
+    let mut note = Vec::new();
+    if app.intercept.edited(&r.url).is_some() {
+        note.push("고침".to_string());
+    }
+    match app.debugger.breakpoints.iter().filter(|b| b.url == r.url).count() {
+        0 => {}
+        count => note.push(format!("● {count}")),
+    }
+    let note = note.join("  ");
+    let room = width.saturating_sub(17 + note.width());
+    let spans = vec![
         Span::styled(format!("{kind:<5}"), color),
         format!("{size:>9}  ").dim(),
-        Span::raw(short_url(&r.url, page, width.saturating_sub(16))),
-    ]
+        Span::raw(short_url(&r.url, page, room)),
+    ];
+    if note.is_empty() { spans } else { split(spans, note.yellow(), width).spans }
 }
 
 fn storage(row: &StorageRow, width: usize) -> Vec<Span<'static>> {
@@ -481,9 +629,11 @@ fn log_entry(entry: &ConsoleEntry, width: usize) -> Vec<Span<'static>> {
 }
 
 /// `page`와 출처가 같은 요청은 경로만 보여 준다.
-fn request(r: &RequestEntry, page: &str, width: usize) -> Vec<Span<'static>> {
+fn request(app: &App, r: &RequestEntry, page: &str, width: usize) -> Vec<Span<'static>> {
     let (status, color) = match (&r.state, r.http_status) {
+        _ if app.intercept.is_held(&r.id) => ("STOP".into(), Color::Yellow),
         (Status::Failed(_), _) => ("ERR".into(), Color::Red),
+        (Status::Done, None) => ("-".into(), Color::DarkGray),
         (_, None) => ("...".into(), Color::DarkGray),
         (_, Some(code)) => (
             code.to_string(),
@@ -494,7 +644,11 @@ fn request(r: &RequestEntry, page: &str, width: usize) -> Vec<Span<'static>> {
             },
         ),
     };
-    let size = if r.cached { "캐시".into() } else { r.size.map_or("-".into(), human_size) };
+    let size = match r {
+        _ if r.answered => "규칙".into(),
+        _ if r.cached => "캐시".into(),
+        _ => r.size.map_or("-".into(), human_size),
+    };
     let size = format!("{}{size}", " ".repeat(9usize.saturating_sub(size.width())));
     let time = r.millis().map_or("-".into(), |ms| format!("{ms} ms"));
     let facts = format!(" {:<7} {:<10} {size} {time:>9}  ", fit(&r.method, 7), fit(&r.kind, 10));
@@ -723,6 +877,65 @@ mod tests {
     }
 
     #[test]
+    fn draws_code_and_the_debugger() {
+        use crate::app::debug::Breakpoint;
+        for width in [80, 120] {
+            let mut app = open(vec![]);
+            app.update(Msg::Resize(width, 24));
+            let parsed = json!({ "scriptId": "7", "url": "http://a/x.js", "startLine": 0, "startColumn": 0 });
+            event(&mut app, "Debugger.scriptParsed", parsed);
+            keys(&mut app, "4");
+            let url = "http://a/x.js".to_string();
+            let file = Resource { frame: "t".into(), url: url.clone(), kind: "Script".into(), size: 0 };
+            done(&mut app, Outcome::Sources(Ok(vec![file])));
+            let effects = app.update(Msg::Key { key: KeyEvent::from(KeyCode::Enter), burst: false });
+            let [crate::app::Effect::LoadCode(item)] = &effects[..] else { panic!("{effects:?}") };
+            let text = format!("let a;\n\tfoo();\u{1b}\n{}", "긴".repeat(100));
+            done(&mut app, Outcome::Code { item: item.clone(), result: Ok(text) });
+            let wanted = Breakpoint { id: "b".into(), url, line: 1, bound: true, ..Breakpoint::default() };
+            done(&mut app, Outcome::Breakpoint(Ok(wanted)));
+            let lines = render(&app, width, 24).0;
+            assert!(lines[1].starts_with(">   1 │ let a;"), "{}", lines[1]);
+            assert!(lines[2].starts_with("    2●│   foo();\u{fffd}"), "{}", lines[2]);
+            assert!(lines[4].starts_with("      │ 긴"), "{}", lines[4]);
+            assert_eq!(lines[2].contains("x.js:2"), width == 120, "{}", lines[2]);
+
+            let scope = json!({ "type": "local", "object": { "type": "object", "objectId": "o" } });
+            let frame = json!({ "callFrameId": "c", "functionName": "가나다", "scopeChain": [scope],
+                "location": { "scriptId": "7", "lineNumber": 1, "columnNumber": 1 } });
+            event(&mut app, "Debugger.paused", json!({ "callFrames": [frame], "reason": "other" }));
+            assert!(render(&app, width, 24).0[0].contains("멈춤 x.js:2"));
+            keys(&mut app, "s");
+            let lines = render(&app, width, 24).0;
+            let row = lines.iter().find(|l| l.contains("가나다")).unwrap();
+            assert!(row.contains(">   가나다") && row.ends_with("x.js:2"), "{row}");
+            assert!(lines.iter().any(|l| l.contains("▾ Local")), "{lines:?}");
+            assert_eq!(lines[1].contains("let a;"), width == 120);
+        }
+    }
+
+    #[test]
+    fn draws_rules_and_held_requests() {
+        let mut app = open(vec![]);
+        keys(&mut app, "3s");
+        assert!(screen(&app)[1].contains("규칙이 없습니다"));
+        keys(&mut app, "a/api\na/x\n");
+        let lines = screen(&app);
+        assert!(lines[1].starts_with("  ● stop   */api*") && lines[2].starts_with("> ●"), "{lines:?}");
+        assert!(lines[0].contains("규칙 2"), "{}", lines[0]);
+        app.update(Msg::Key { key: KeyEvent::from(KeyCode::Esc), burst: false });
+        let request = json!({ "url": "http://a/api", "method": "GET", "headers": {} });
+        let params = json!({ "requestId": "1", "timestamp": 1.0, "type": "Fetch", "request": request });
+        event(&mut app, "Network.requestWillBeSent", params);
+        event(
+            &mut app,
+            "Fetch.requestPaused",
+            json!({ "requestId": "i", "networkId": "1", "request": request }),
+        );
+        assert!(screen(&app)[3].starts_with("> STOP GET"), "{}", screen(&app)[3]);
+    }
+
+    #[test]
     fn deep_nodes_stay_on_screen() {
         let deep = (10..110).rev().fold(el(200, "b", vec![]), |child, id| el(id, "div", vec![child]));
         let mut app = open(vec![deep]);
@@ -899,7 +1112,11 @@ mod tests {
     fn survives_tiny_terminals() {
         let mut app = open(vec![el(3, "p", vec![])]);
         log(&mut app, "log", "한글");
-        for input in ["1", "2", "3", "4", "5", "6", "2\n", "q2i한글", "\n"] {
+        let paused = json!({ "callFrames": [{ "functionName": "f", "scopeChain": [],
+            "location": { "scriptId": "7", "lineNumber": 0, "columnNumber": 0 } }], "reason": "other" });
+        event(&mut app, "Debugger.paused", paused);
+        keys(&mut app, "1");
+        for input in ["1", "2", "3", "4", "4s", "3s", "5", "6", "2\n", "q2i한글", "\n"] {
             keys(&mut app, input);
             for (width, height) in
                 [(0, 0), (1, 1), (2, 2), (10, 3), (3, 24), (80, 1), (100, 2), (100, 9), (110, 12)]

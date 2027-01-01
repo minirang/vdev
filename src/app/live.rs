@@ -86,7 +86,7 @@ impl Live {
 
 impl App {
     pub(super) fn sync_live(&mut self, tick: bool, effects: &mut Vec<Effect>) {
-        let styles_shown = self.pane_width().is_some() || matches!(self.popup, Some(Popup::Styles { .. }));
+        let styles_shown = self.shows_styles();
         // 창 크기처럼 이벤트 없이 바뀌는 값도 있다.
         self.live.styles.stale |= tick;
         if styles_shown && self.mode == Mode::Normal && !self.styles_pending && self.live.styles.take(tick) {
@@ -99,7 +99,9 @@ impl App {
                 self.live.tabs_pending = true;
                 effects.push(Effect::RefreshTabs);
             }
-            Some(Popup::Output { .. }) if self.live.asked.is_none() => {
+            Some(Popup::Output { .. } | Popup::Code(_) | Popup::Debug { .. })
+                if self.live.asked.is_none() =>
+            {
                 let item = match &self.live.viewing {
                     Some(Viewing::Node(node)) => Some(ExportItem::OuterHtml(*node)),
                     Some(Viewing::Source(resource)) => Some(self.source_item(resource.clone())),
@@ -110,10 +112,11 @@ impl App {
                     effects.push(Effect::Refresh(item));
                 }
             }
-            Some(Popup::Output { .. }) => {}
+            Some(Popup::Output { .. } | Popup::Code(_) | Popup::Debug { .. }) => {}
             _ => self.live.viewing = None,
         }
         if tick {
+            self.settle_steps();
             effects.extend(self.restore());
         }
     }
@@ -131,6 +134,13 @@ impl App {
 
     fn replace_output(&mut self, text: String) {
         let (width, page) = (self.size.0.into(), self.page());
+        if let Some(code) = self.code_mut() {
+            if code.text != text {
+                code.set_text(text);
+                code.keep_top(page);
+            }
+            return;
+        }
         if let Some(Popup::Output { pager }) = &mut self.popup
             && pager.text != text
         {
@@ -173,7 +183,7 @@ impl App {
         // 새 문서에서는 같은 번호가 다른 노드를 가리킬 수 있다.
         let viewing = self.live.viewing.take_if(|v| matches!(v, Viewing::Node(_))).is_some();
         self.live.asked = None;
-        let Some(selector) = self.dom.selector(self.dom.selected) else { return };
+        let Some(selector) = self.dom.selector(self.dom.outermost(self.dom.selected)) else { return };
         let in_styles = [&self.popup, &self.under].iter().any(|p| matches!(p, Some(Popup::Styles { .. })));
         if selector == "html" && !in_styles && !viewing {
             return;

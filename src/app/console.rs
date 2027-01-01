@@ -158,7 +158,7 @@ fn apply_specifiers(template: &str, args: &[&Value]) -> (String, usize) {
     (out, used)
 }
 
-fn format_value(v: &Value) -> String {
+pub(super) fn format_value(v: &Value) -> String {
     if let Some(text) = v["value"].as_str().or(v["unserializableValue"].as_str()) {
         return text.into();
     }

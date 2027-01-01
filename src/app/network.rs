@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::Value;
 
@@ -36,9 +36,26 @@ pub struct RequestEntry {
     pub redirected: bool,
     /// 네트워크를 거치지 않고 캐시에서 왔다.
     pub cached: bool,
+    /// 가로채기 규칙이 대신 답했다.
+    pub answered: bool,
+    /// WebSocket과 EventSource로 주고받은 것.
+    pub messages: VecDeque<Message>,
+    /// 오래되어 버린 메시지의 수.
+    pub dropped: usize,
     has_extra_request: bool,
     has_extra_response: bool,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub sent: bool,
+    pub text: String,
+}
+
+const MAX_MESSAGES: usize = 1000;
+
+/// 메시지 하나에서 보관할 글자 수.
+const MAX_MESSAGE: usize = 4000;
 
 /// Network 탭의 종류 필터. 첫 번째는 전체다.
 pub const FILTERS: [&str; 7] = ["전체", "Fetch/XHR", "문서", "CSS", "JS", "이미지", "기타"];
@@ -58,6 +75,16 @@ impl RequestEntry {
 
     pub fn millis(&self) -> Option<u64> {
         self.finished.map(|end| ((end - self.started) * 1000.0).round().max(0.0) as u64)
+    }
+
+    fn push_message(&mut self, sent: bool, text: &str) {
+        if self.messages.len() == MAX_MESSAGES {
+            self.messages.pop_front();
+            self.dropped += 1;
+        }
+        let end = text.char_indices().nth(MAX_MESSAGE).map_or(text.len(), |(n, _)| n);
+        let more = if end < text.len() { "…" } else { "" };
+        self.messages.push_back(Message { sent, text: format!("{}{more}", &text[..end]) });
     }
 
     fn set_response(&mut self, response: &Value) {
@@ -90,6 +117,12 @@ impl NetworkLog {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.early_headers.clear();
+    }
+
+    pub(super) fn mark_answered(&mut self, id: &str) {
+        if let Some(entry) = self.entries.iter_mut().rev().find(|e| e.id == id) {
+            entry.answered = true;
+        }
     }
 
     /// 가장 오래된 요청을 버렸으면 `true`.
@@ -144,6 +177,45 @@ impl NetworkLog {
                 entry.finished = time;
                 entry.state = Status::Failed(params["errorText"].as_str().unwrap_or_default().into());
             }
+            ("Network.webSocketCreated", _) => {
+                // 시각이 없는 이벤트다. 연결을 시작할 때 고친다.
+                let now = self.entries.iter().map(|e| e.finished.unwrap_or(e.started)).fold(0.0, f64::max);
+                let request = serde_json::json!({ "url": params["url"], "method": "GET" });
+                let sent = serde_json::json!({ "request": request, "type": "WebSocket", "timestamp": now });
+                return self.push(id, &sent);
+            }
+            ("Network.webSocketWillSendHandshakeRequest", Some(entry)) => {
+                entry.started = time.unwrap_or(entry.started);
+                entry.request_headers = headers(&params["request"]["headers"]);
+            }
+            ("Network.webSocketHandshakeResponseReceived", Some(entry)) => {
+                entry.set_response(&params["response"]);
+            }
+            ("Network.webSocketFrameSent" | "Network.webSocketFrameReceived", Some(entry)) => {
+                let frame = &params["response"];
+                let data = frame["payloadData"].as_str().unwrap_or_default();
+                let sent = method.ends_with("Sent");
+                match frame["opcode"].as_u64() {
+                    Some(2) => entry.push_message(sent, &format!("(바이너리) {data}")),
+                    _ => entry.push_message(sent, data),
+                }
+            }
+            ("Network.webSocketFrameError", Some(entry)) => {
+                entry.state = Status::Failed(params["errorMessage"].as_str().unwrap_or_default().into());
+            }
+            ("Network.webSocketClosed", Some(entry)) => {
+                entry.finished = time;
+                if entry.state == Status::Pending {
+                    entry.state = Status::Done;
+                }
+            }
+            ("Network.eventSourceMessageReceived", Some(entry)) => {
+                let text = |key: &str| params[key].as_str().unwrap_or_default();
+                match text("eventName") {
+                    "" | "message" => entry.push_message(false, text("data")),
+                    name => entry.push_message(false, &format!("[{name}] {}", text("data"))),
+                }
+            }
             _ => {}
         }
         false
@@ -170,7 +242,7 @@ impl NetworkLog {
     }
 }
 
-fn headers(json: &Value) -> Headers {
+pub(super) fn headers(json: &Value) -> Headers {
     let pairs = json.as_object().into_iter().flatten();
     pairs.map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().into())).collect()
 }

@@ -13,16 +13,21 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::app::console::{ConsoleEntry, entry_from_evaluate};
+use crate::app::debug::{Breakpoint, Step, properties};
 use crate::app::dom::NodeId;
 use crate::app::edit::Edit;
+use crate::app::emulate::{Device, Speed};
+use crate::app::intercept::{Changes, Verdict, answer_text};
 use crate::app::network::to_curl;
 use crate::app::panels::{
-    Area, StorageItem, cookie_moved, cookie_text, parse_cookie, resources, storage_rows,
+    Area, Resource, StorageItem, cookie_moved, cookie_text, parse_cookie, resources, sort_resources,
+    storage_rows,
 };
 use crate::app::popup::Body;
 use crate::app::{Destination, Effect, ExportItem, Exported, Msg, Outcome};
 use crate::cdp::browser::{Browser, Target};
-use crate::cdp::client::{CdpError, Client};
+use crate::cdp::client::CdpError;
+use crate::cdp::tab::{DOMAINS, FrameNo, Tab, tagged};
 use crate::shell::run::{SHELL_TIMEOUT, Shell, expand};
 use crate::text::origin;
 
@@ -93,7 +98,7 @@ pub struct Runner {
     shell: Shell,
     copy: Arc<Mutex<CopyFn>>,
     reporter: Reporter,
-    client: Arc<Mutex<Option<Client>>>,
+    client: Arc<Mutex<Option<Tab>>>,
     attaching: Option<JoinHandle<()>>,
     running: Option<Running>,
 }
@@ -146,8 +151,19 @@ impl Runner {
                 }
             }
             // 화면에 그려지지 않는 요소는 하이라이트할 수 없지만 오류로 알릴 일은 아니다.
-            Effect::Highlight(node) => self.call("Overlay.highlightNode", highlight(node), |_| {}),
-            Effect::HideHighlight => self.call("Overlay.hideHighlight", json!({}), |_| {}),
+            Effect::Highlight(node) => {
+                if let Some(tab) = self.client().filter(|t| t.frames().len() > 1) {
+                    tab.call_all("Overlay.hideHighlight", json!({}));
+                }
+                self.call("Overlay.highlightNode", highlight(node), |_| {});
+                // 콘솔에서 `$0`으로 쓴다.
+                self.call("DOM.setInspectedNode", json!({ "nodeId": node }), |_| {});
+            }
+            Effect::HideHighlight => {
+                if let Some(tab) = self.client() {
+                    tab.call_all("Overlay.hideHighlight", json!({}));
+                }
+            }
             Effect::SearchDom(query) => {
                 let client = self.client();
                 tokio::spawn(async move {
@@ -165,9 +181,8 @@ impl Runner {
                 });
             }
             Effect::LoadSources => {
-                self.call("Page.getResourceTree", json!({}), move |result| {
-                    reporter.send(Outcome::Sources(result.map(|r| resources(&r)).map_err(|e| e.to_string())));
-                });
+                let client = self.client();
+                tokio::spawn(async move { reporter.send(Outcome::Sources(load_sources(client).await)) });
             }
             Effect::LoadStorage { origin } => {
                 let client = self.client();
@@ -262,12 +277,13 @@ impl Runner {
                     }
                 });
             }
-            Effect::Eval(source) => {
+            Effect::Eval { source, frame } => {
                 let (client, shell) = (self.client(), self.shell.clone());
                 let in_page = Arc::new(AtomicBool::new(false));
                 let started = in_page.clone();
                 let task = tokio::spawn(async move {
-                    reporter.send(Outcome::Evaluated(evaluate(client, &shell, &source, &started).await));
+                    reporter
+                        .send(Outcome::Evaluated(evaluate(client, &shell, &source, frame, &started).await));
                 });
                 self.running =
                     Some(Running { task, cancelled: |reason| Outcome::Evaluated(Err(reason)), in_page });
@@ -344,11 +360,114 @@ impl Runner {
                     reporter.send(Outcome::Tabs(browser.tabs().await.map_err(|e| format!("{e:#}"))));
                 });
             }
+            Effect::LoadCode(item) => {
+                let (client, shell) = (self.client(), self.shell.clone());
+                tokio::spawn(async move {
+                    let content = resolve(client, &shell, item.clone()).await;
+                    let result = content.map(|c| String::from_utf8_lossy(&c).into_owned());
+                    reporter.send(Outcome::Code { item, result });
+                });
+            }
+            Effect::SetBreakpoint(wanted) => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    reporter.send(Outcome::Breakpoint(set_breakpoint(client, wanted).await));
+                });
+            }
+            Effect::RemoveBreakpoint(id) => {
+                if let Some(tab) = self.client() {
+                    tab.keep(&format!("breakpoint {id}"), None);
+                    tab.call_all("Debugger.removeBreakpoint", json!({ "breakpointId": id }));
+                }
+            }
+            Effect::EnableBreakpoints(on) => {
+                self.set_all("active", "Debugger.setBreakpointsActive", json!({ "active": on }));
+            }
+            Effect::PauseOnExceptions(state) => {
+                self.set_all("exceptions", "Debugger.setPauseOnExceptions", json!({ "state": state }));
+            }
+            Effect::Pause => self.call("Debugger.pause", json!({}), |_| {}),
+            Effect::Step { session, step } => {
+                let method = match step {
+                    Step::Continue => "Debugger.resume",
+                    Step::Over => "Debugger.stepOver",
+                    Step::Into => "Debugger.stepInto",
+                    Step::Out => "Debugger.stepOut",
+                };
+                if let Some(tab) = self.client() {
+                    tab.call_in(session, method, json!({}), |_| {});
+                }
+            }
+            Effect::LoadProperties { object, path } => {
+                let params = json!({ "objectId": object, "ownProperties": true, "generatePreview": true });
+                self.call("Runtime.getProperties", params, move |result| {
+                    let list = properties(&result.unwrap_or_default());
+                    reporter.send(Outcome::Properties { object, path, list });
+                });
+            }
+            Effect::SetRules(patterns) => {
+                let on = !patterns.is_empty();
+                // 메모리 캐시에서 읽는 파일은 가로챌 수 없다.
+                self.set_all("cache", "Network.setCacheDisabled", json!({ "cacheDisabled": on }));
+                let patterns: Vec<_> = patterns.iter().map(|p| json!({ "urlPattern": p })).collect();
+                match on {
+                    true => self.set_all("fetch", "Fetch.enable", json!({ "patterns": patterns })),
+                    false => self.set_all("fetch", "Fetch.disable", json!({})),
+                }
+            }
+            Effect::Answer { id, verdict } => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    let (method, params) = answer(&id, &verdict);
+                    let Err(error) = send(&client, method, params).await else { return };
+                    // 답하지 못한 요청이 영원히 멈춰 있지 않게 그대로 보낸다.
+                    let _ = send(&client, "Fetch.continueRequest", json!({ "requestId": id })).await;
+                    if verdict != Verdict::Continue(Changes::default()) {
+                        reporter.send(Outcome::Failed(format!("요청을 고치지 못했습니다: {error}")));
+                    }
+                });
+            }
+            Effect::LoadAnswer(request) => {
+                self.call("Network.getResponseBody", json!({ "requestId": request.id }), move |result| {
+                    let body = result.map_err(|e| e.to_string()).and_then(|r| decode_body(&r, "body"));
+                    let result = body.and_then(|body| match body.text() {
+                        Some(text) => Ok(answer_text(&request, text)),
+                        None => Err("바이너리 응답은 고칠 수 없습니다".into()),
+                    });
+                    let url = request.url.split('#').next().unwrap_or_default().into();
+                    reporter.send(Outcome::Answer { url, result });
+                });
+            }
+            Effect::Throttle(speed) => {
+                let Speed { latency, bytes, .. } =
+                    speed.unwrap_or(Speed { name: "", latency: 0.0, bytes: -1.0 });
+                let params = json!({ "offline": bytes == 0.0, "latency": latency,
+                    "downloadThroughput": bytes, "uploadThroughput": bytes });
+                self.set_all("speed", "Network.emulateNetworkConditions", params);
+            }
+            Effect::Emulate(device) => {
+                let touch = device.as_ref().is_some_and(|d| d.mobile);
+                match device {
+                    Some(Device { width, height, scale, mobile, .. }) => {
+                        let params = json!({ "width": width, "height": height,
+                            "deviceScaleFactor": scale, "mobile": mobile });
+                        self.call("Emulation.setDeviceMetricsOverride", params, |_| {});
+                    }
+                    None => self.call("Emulation.clearDeviceMetricsOverride", json!({}), |_| {}),
+                }
+                self.call("Emulation.setTouchEmulationEnabled", json!({ "enabled": touch }), |_| {});
+            }
+            Effect::Screenshot { path, force } => {
+                let client = self.client();
+                tokio::spawn(async move {
+                    reporter.send(Outcome::Exported(screenshot(client, path, force).await));
+                });
+            }
             Effect::Quit => {}
         }
     }
 
-    fn client(&self) -> Option<Client> {
+    fn client(&self) -> Option<Tab> {
         lock(&self.client).clone()
     }
 
@@ -361,6 +480,12 @@ impl Runner {
         match self.client() {
             Some(client) => client.call(method, params, on_reply),
             None => on_reply(Err(CdpError::Closed)),
+        }
+    }
+
+    fn set_all(&self, key: &str, method: &str, params: Value) {
+        if let Some(tab) = self.client() {
+            tab.set_all(key, method, params);
         }
     }
 
@@ -406,7 +531,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-async fn connect(browser: &Browser, target: &Target, reporter: &Reporter) -> anyhow::Result<Client> {
+async fn connect(browser: &Browser, target: &Target, reporter: &Reporter) -> anyhow::Result<Tab> {
     let Reporter { conn, tx } = reporter.clone();
     let closed = tx.clone();
     let on_event = move |event| {
@@ -415,18 +540,19 @@ async fn connect(browser: &Browser, target: &Target, reporter: &Reporter) -> any
     let on_close = move |reason| {
         let _ = closed.send(Msg::Closed { conn, reason });
     };
-    let client = browser.attach(&target.id, on_event, on_close).await?;
+    let client = Tab::open(browser, &target.id, on_event, on_close).await?;
     // 재시작한 뒤 아직 불러오지 않은 탭은 답하지 않는다. 새로고침하면 바쁜 탭의 내용이 사라지므로 띄우기만 한다.
     if timeout(Duration::from_secs(1), client.send("DOM.enable", json!({}))).await.is_err() {
         browser.show(&target.id).await;
     }
-    for domain in ["DOM", "Overlay", "Runtime", "Log", "Network", "Page", "CSS", "Performance"] {
+    for domain in DOMAINS {
         let method = format!("{domain}.enable");
         let result = timeout(Duration::from_secs(10), client.send(&method, json!({}))).await;
         result
             .map_err(|_| anyhow::anyhow!("탭이 응답하지 않습니다. 브라우저에서 이 탭을 확인하세요"))?
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
+    client.watch_frames();
     Ok(client)
 }
 
@@ -442,36 +568,46 @@ fn highlight(node: NodeId) -> Value {
     }})
 }
 
-async fn search(client: Option<Client>, query: &str) -> Result<Vec<NodeId>, CdpError> {
+async fn search(client: Option<Tab>, query: &str) -> Result<Vec<NodeId>, CdpError> {
     let client = client.ok_or(CdpError::Closed)?;
-    // 검색 중에 문서를 다시 받으면 Chrome이 검색 결과를 버린다.
-    let mut result = search_once(&client, query).await;
-    for _ in 0..3 {
-        if !matches!(result, Err(CdpError::Protocol(_))) {
-            break;
+    let mut found = Vec::new();
+    for frame in client.frames() {
+        // 검색 중에 문서를 다시 받으면 Chrome이 검색 결과를 버린다.
+        let mut result = search_once(&client, frame, query).await;
+        for _ in 0..3 {
+            if !matches!(result, Err(CdpError::Protocol(_))) {
+                break;
+            }
+            result = search_once(&client, frame, query).await;
         }
-        result = search_once(&client, query).await;
+        match result {
+            Ok(nodes) => found.extend(nodes),
+            Err(error) if frame == 0 => return Err(error),
+            Err(_) => {}
+        }
     }
-    result
+    found.truncate(MAX_HITS as usize);
+    Ok(found)
 }
 
-async fn search_once(client: &Client, query: &str) -> Result<Vec<NodeId>, CdpError> {
-    let found = client.send("DOM.performSearch", json!({ "query": query })).await?;
+async fn search_once(client: &Tab, frame: FrameNo, query: &str) -> Result<Vec<NodeId>, CdpError> {
+    let found = client.send_in(frame, "DOM.performSearch", json!({ "query": query })).await?;
     let (id, count) = (&found["searchId"], found["resultCount"].as_u64().unwrap_or(0).min(MAX_HITS));
     let mut nodes = Vec::new();
     if count > 0 {
         let range = json!({ "searchId": id, "fromIndex": 0, "toIndex": count });
-        let results = client.send("DOM.getSearchResults", range).await?;
+        let results = client.send_in(frame, "DOM.getSearchResults", range).await?;
         nodes = results["nodeIds"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
     }
-    let _ = client.send("DOM.discardSearchResults", json!({ "searchId": id })).await;
+    let _ = client.send_in(frame, "DOM.discardSearchResults", json!({ "searchId": id })).await;
     Ok(nodes)
 }
 
 async fn evaluate(
-    client: Option<Client>,
+    client: Option<Tab>,
     shell: &Shell,
     source: &str,
+    frame: Option<String>,
     in_page: &AtomicBool,
 ) -> Result<ConsoleEntry, String> {
     let client = client.ok_or_else(|| CdpError::Closed.to_string())?;
@@ -484,44 +620,57 @@ async fn evaluate(
             expression = wrapped;
         }
     }
-    let params = json!({ "expression": expression, "replMode": true, "generatePreview": true,
-        "userGesture": true, "includeCommandLineAPI": true });
     in_page.store(true, Ordering::SeqCst);
-    let response = client.send("Runtime.evaluate", params).await.map_err(|e| e.to_string())?;
+    let response = match frame {
+        Some(frame) => {
+            let params = json!({ "callFrameId": frame, "expression": expression, "generatePreview": true,
+                "includeCommandLineAPI": true });
+            client.send("Debugger.evaluateOnCallFrame", params).await
+        }
+        None => {
+            let params = json!({ "expression": expression, "replMode": true, "generatePreview": true,
+                "userGesture": true, "includeCommandLineAPI": true });
+            client.send("Runtime.evaluate", params).await
+        }
+    };
+    let response = response.map_err(|e| e.to_string())?;
     Ok(entry_from_evaluate(&response))
 }
 
-async fn send(client: &Option<Client>, method: &str, params: Value) -> Result<Value, CdpError> {
+async fn send(client: &Option<Tab>, method: &str, params: Value) -> Result<Value, CdpError> {
     client.as_ref().ok_or(CdpError::Closed)?.send(method, params).await
 }
 
 /// 페이지를 고친다. 수정마다 표시를 남겨 하나씩 되돌릴 수 있게 한다.
-async fn apply(client: &Option<Client>, edit: &Edit) -> Result<(), CdpError> {
+async fn apply(client: &Option<Tab>, edit: &Edit) -> Result<(), CdpError> {
+    let tab = client.as_ref().ok_or(CdpError::Closed)?;
+    let session = edit.session();
     let (method, params) = match edit {
+        Edit::Undo(_) => return tab.send_in(session, "DOM.undo", json!({})).await.map(|_| ()),
+        Edit::Redo(_) => return tab.send_in(session, "DOM.redo", json!({})).await.map(|_| ()),
+        Edit::Rule { frame, selector } => {
+            tab.send_in(session, "DOM.markUndoableState", json!({})).await?;
+            return add_rule(client, frame, selector).await;
+        }
         Edit::Selector { sheet, range, selector } => {
             ("CSS.setRuleSelector", json!({ "styleSheetId": sheet, "range": range, "selector": selector }))
         }
-        Edit::Rule { .. } => ("", Value::Null),
-        Edit::Undo => ("DOM.undo", json!({})),
-        Edit::Redo => ("DOM.redo", json!({})),
         Edit::Remove(node) => ("DOM.removeNode", json!({ "nodeId": node })),
         Edit::Html { node, html } => ("DOM.setOuterHTML", json!({ "nodeId": node, "outerHTML": html })),
+        Edit::Sheet { sheet, text } => {
+            ("CSS.setStyleSheetText", json!({ "styleSheetId": sheet, "text": text }))
+        }
         Edit::Style { sheet, range, text } => (
             "CSS.setStyleTexts",
             json!({ "edits": [{ "styleSheetId": sheet, "range": range, "text": text }] }),
         ),
     };
-    if !matches!(edit, Edit::Undo | Edit::Redo) {
-        send(client, "DOM.markUndoableState", json!({})).await?;
-    }
-    if let Edit::Rule { frame, selector } = edit {
-        return add_rule(client, frame, selector).await;
-    }
-    send(client, method, params).await.map(|_| ())
+    tab.send_in(session, "DOM.markUndoableState", json!({})).await?;
+    tab.send(method, params).await.map(|_| ())
 }
 
 /// DevTools처럼 페이지의 파일은 두고, 따로 만든 스타일시트 끝에 넣는다.
-async fn add_rule(client: &Option<Client>, frame: &str, selector: &str) -> Result<(), CdpError> {
+async fn add_rule(client: &Option<Tab>, frame: &str, selector: &str) -> Result<(), CdpError> {
     let sheet =
         send(client, "CSS.createStyleSheet", json!({ "frameId": frame })).await?["styleSheetId"].take();
     let text = send(client, "CSS.getStyleSheetText", json!({ "styleSheetId": sheet })).await?;
@@ -533,11 +682,98 @@ async fn add_rule(client: &Option<Client>, frame: &str, selector: &str) -> Resul
     send(client, "CSS.addRule", rule).await.map(|_| ())
 }
 
+/// 탭과 iframe이 읽은 파일을 모은다.
+async fn load_sources(client: Option<Tab>) -> Result<Vec<Resource>, String> {
+    let tab = client.ok_or_else(|| CdpError::Closed.to_string())?;
+    let mut trees = Vec::new();
+    for frame in tab.frames() {
+        match tab.send_in(frame, "Page.getResourceTree", json!({})).await {
+            Ok(tree) => trees.push((frame, tree)),
+            Err(error) if frame == 0 => return Err(error.to_string()),
+            Err(_) => {}
+        }
+    }
+    let mut all: Vec<Resource> = Vec::new();
+    for (frame, tree) in trees {
+        for resource in resources(&tree) {
+            if !all.iter().any(|r| r.url == resource.url) {
+                all.push(Resource { frame: tagged(frame, &resource.frame), ..resource });
+            }
+        }
+    }
+    sort_resources(&mut all);
+    Ok(all)
+}
+
+async fn set_breakpoint(client: Option<Tab>, wanted: Breakpoint) -> Result<Breakpoint, String> {
+    let tab = client.ok_or_else(|| CdpError::Closed.to_string())?;
+    let params = json!({ "url": wanted.url, "lineNumber": wanted.line, "columnNumber": wanted.column,
+        "condition": wanted.condition });
+    let mut replies = tab.send_all("Debugger.setBreakpointByUrl", params.clone()).await.into_iter();
+    let main = replies.next().unwrap_or(Err(CdpError::Closed)).map_err(|e| e.to_string())?;
+    let id = main["breakpointId"].as_str().unwrap_or_default().to_string();
+    tab.keep(&format!("breakpoint {id}"), Some(("Debugger.setBreakpointByUrl", params)));
+    let place = |reply: &Value| {
+        let place = &reply["locations"][0];
+        Some((place["lineNumber"].as_u64()? as usize, place["columnNumber"].as_u64()? as usize))
+    };
+    let found = place(&main).or_else(|| replies.filter_map(Result::ok).find_map(|r| place(&r)));
+    let (line, column) = found.unwrap_or((wanted.line, wanted.column));
+    Ok(Breakpoint { id, line, column, bound: found.is_some(), ..wanted })
+}
+
+/// 가로챈 요청에 보낼 명령.
+fn answer(id: &str, verdict: &Verdict) -> (&'static str, Value) {
+    let encode = |text: &str| BASE64_STANDARD.encode(text);
+    let headers = |list: &[(String, String)]| -> Value {
+        list.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect()
+    };
+    match verdict {
+        Verdict::Block => ("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" })),
+        Verdict::Answer(answer) => (
+            "Fetch.fulfillRequest",
+            json!({ "requestId": id, "responseCode": answer.status,
+                "responseHeaders": headers(&answer.headers), "body": encode(&answer.body) }),
+        ),
+        Verdict::Continue(changes) => {
+            let mut params = json!({ "requestId": id });
+            let mut set = |key: &str, value: Option<Value>| {
+                if let Some(value) = value {
+                    params[key] = value;
+                }
+            };
+            set("url", changes.url.as_deref().map(Value::from));
+            set("method", changes.method.as_deref().map(Value::from));
+            set("headers", changes.headers.as_deref().map(headers));
+            set("postData", changes.body.as_deref().map(encode).map(Value::from));
+            ("Fetch.continueRequest", params)
+        }
+    }
+}
+
+async fn screenshot(client: Option<Tab>, path: PathBuf, force: bool) -> Result<Exported, String> {
+    let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+    let format = match extension.as_str() {
+        "jpg" | "jpeg" => "jpeg",
+        "webp" => "webp",
+        "png" => "png",
+        _ => return Err("파일 이름을 .png, .jpg, .webp 중 하나로 끝내세요".into()),
+    };
+    let shot = send(&client, "Page.captureScreenshot", json!({ "format": format }));
+    let shot = timeout(Duration::from_secs(10), shot).await;
+    let shot = shot.map_err(|_| "화면을 찍지 못했습니다. 브라우저에서 이 탭을 앞으로 가져오세요")?;
+    let data = shot.map_err(|e| e.to_string())?["data"].take();
+    let bytes = BASE64_STANDARD.decode(data.as_str().unwrap_or_default()).map_err(|e| e.to_string())?;
+    let path = expand_home(path);
+    write_file(&path, &bytes, force).map_err(|e| e.replace(":w!", ":shot!"))?;
+    Ok(Exported::Wrote { path, bytes: bytes.len() })
+}
+
 fn now() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
-async fn find_cookie(client: &Option<Client>, item: &StorageItem) -> Result<(Value, String), String> {
+async fn find_cookie(client: &Option<Tab>, item: &StorageItem) -> Result<(Value, String), String> {
     let mut reply = send(client, "Network.getCookies", json!({})).await.map_err(|e| e.to_string())?;
     let same = |c: &&mut Value| {
         let scope = item.scope.as_ref().is_some_and(|(d, p)| c["domain"] == **d && c["path"] == **p);
@@ -551,7 +787,7 @@ async fn find_cookie(client: &Option<Client>, item: &StorageItem) -> Result<(Val
 
 /// 저장한 쿠키의 이름을 돌려준다.
 async fn set_cookie(
-    client: &Option<Client>,
+    client: &Option<Tab>,
     page: &str,
     old: &Value,
     original: &str,
@@ -573,7 +809,7 @@ async fn set_cookie(
 }
 
 /// 패널을 채우는 요청. 실패하거나 페이지가 바빠서 늦으면 빈 값으로 둔다.
-async fn ask(client: &Option<Client>, method: &str, params: Value) -> Value {
+async fn ask(client: &Option<Tab>, method: &str, params: Value) -> Value {
     let Some(client) = client else { return Value::Null };
     timeout(Duration::from_secs(5), client.send(method, params))
         .await
@@ -586,7 +822,7 @@ fn storage_id(origin: &str, area: Area) -> Value {
     json!({ "securityOrigin": origin, "isLocalStorage": area == Area::Local })
 }
 
-async fn load_storage(client: &Option<Client>, origin: &str) -> Outcome {
+async fn load_storage(client: &Option<Tab>, origin: &str) -> Outcome {
     let items = async |area| {
         ask(client, "DOMStorage.getDOMStorageItems", json!({ "storageId": storage_id(origin, area) })).await
     };
@@ -605,7 +841,7 @@ fn decode_body(response: &Value, field: &str) -> Result<Body, String> {
 }
 
 /// 내보낼 항목의 내용을 가져온다.
-async fn resolve(client: Option<Client>, shell: &Shell, item: ExportItem) -> Result<Vec<u8>, String> {
+async fn resolve(client: Option<Tab>, shell: &Shell, item: ExportItem) -> Result<Vec<u8>, String> {
     let connection = client.clone();
     let call = |method: &'static str, params: Value| async move {
         let client = connection.ok_or(CdpError::Closed);
@@ -635,7 +871,14 @@ async fn resolve(client: Option<Client>, shell: &Shell, item: ExportItem) -> Res
             let result = result.map_err(|e| format!("본문을 가져오지 못했습니다: {e}"))?;
             Ok(decode_body(&result, "body")?.bytes)
         }
-        ExportItem::Resource { resource, sheet, request } => {
+        ExportItem::Resource { edited: Some(text), .. } => Ok(text.into()),
+        ExportItem::Resource { resource, script, sheet, request, .. } => {
+            if let Some(id) = script
+                && let Ok(result) = call.clone()("Debugger.getScriptSource", json!({ "scriptId": id })).await
+                && let Some(text) = result["scriptSource"].as_str().filter(|s| !s.is_empty())
+            {
+                return Ok(text.into());
+            }
             // 원본 대신 지금 페이지에 적용된 내용을 보여 준다.
             if let Some(id) = sheet
                 && let Ok(result) = call.clone()("CSS.getStyleSheetText", json!({ "styleSheetId": id })).await

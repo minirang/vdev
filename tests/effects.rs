@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{Route, TestChrome, serve};
+use futures_util::{SinkExt, StreamExt};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -99,7 +100,13 @@ impl Session {
 
     async fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
         let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
         while !done(&self.app) {
+            // 메시지가 끝없이 이어져도 제때 끝낸다.
+            if Instant::now() > deadline {
+                let from = seen.len().saturating_sub(30);
+                panic!("flooded: {what}; {} messages: {:#?}", seen.len(), &seen[from..]);
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             let Ok(msg) = tokio::time::timeout(left, self.messages.recv()).await else {
                 panic!(
@@ -108,7 +115,13 @@ impl Session {
                     self.app.console.iter().collect::<Vec<_>>()
                 );
             };
-            self.update(msg.unwrap());
+            let msg = msg.unwrap();
+            seen.push(match &msg {
+                Msg::Cdp { event, .. } => event.method.clone(),
+                Msg::Done { outcome, .. } => format!("{outcome:?}").chars().take(60).collect(),
+                _ => String::new(),
+            });
+            self.update(msg);
         }
     }
 
@@ -157,6 +170,7 @@ fn finished(app: &App, path: &str) -> bool {
 fn output(app: &App) -> Option<String> {
     match &app.popup {
         Some(Popup::Output { pager } | Popup::Request { pager, .. }) => Some(pager.lines.join("\n")),
+        Some(Popup::Code(code)) => Some(code.text.clone()),
         _ => None,
     }
 }
@@ -551,10 +565,8 @@ async fn shows_source_files() {
     s.keys("4");
     s.until("sources", |app| app.sources.iter().any(|r| r.url.ends_with("/a.js"))).await;
     s.keys("/a.js<CR><CR>");
-    s.until("content", |app| {
-        output(app).is_some_and(|o| o.contains("1 │ // 한글") && o.contains("2 │ let a"))
-    })
-    .await;
+    s.until("content", |app| app.code().is_some_and(|c| c.text == "// 한글\nlet a" && c.rows.len() == 2))
+        .await;
 }
 
 #[tokio::test]
@@ -863,4 +875,348 @@ async fn keeps_the_selection_after_a_reload() {
     s.live("restored", |app| matches!(app.popup, Some(Popup::Styles { .. }))).await;
     let row = &s.app.dom.rows()[s.app.dom.row_of(s.app.dom.selected).unwrap()];
     assert_eq!(row.label, "<p class=\"late\">b</p>");
+}
+
+/// `localhost`는 `127.0.0.1`과 다른 사이트라서 iframe이 다른 프로세스에서 돈다.
+const OUTSIDE: &str = "<iframe id=out></iframe>
+    <script>out.src = 'http://localhost:' + location.port + '/inner'</script>";
+
+const INNER: &str = "<style>.box { color: red }</style><p class=box>안쪽 글</p>
+    <script>console.log('iframe에서'); fetch('/data')</script>";
+
+fn inner_routes() -> Vec<Route> {
+    let html = "text/html; charset=utf-8";
+    vec![("/inner", html, INNER.into()), ("/data", "application/json", "{\"n\":1}".into())]
+}
+
+#[tokio::test]
+async fn shows_and_edits_cross_origin_iframes() {
+    let (mut s, _) = Session::serve(OUTSIDE, inner_routes()).await;
+    s.until("iframe log", |app| app.console.iter().any(|e| e.text == "iframe에서")).await;
+    s.until("iframe request", |app| finished(app, "/data") && finished(app, "/inner")).await;
+    s.js_until("document.readyState", "complete").await;
+    s.keys("1/.box<CR>");
+    s.until("hit", |app| app.dom.rows().iter().any(|r| r.label.contains("안쪽 글"))).await;
+    assert!(s.labels().iter().any(|l| l.starts_with("#document http://localhost")), "{:?}", s.labels());
+    let node = s.app.dom.selected;
+
+    // 스타일도 iframe의 것을 보고 고친다.
+    s.keys("s");
+    s.until("styles", |app| app.styles_all.iter().any(|l| l.text == "  color: red;")).await;
+    let at = s.app.styles_all.iter().position(|l| l.text == "  color: red;").unwrap();
+    s.keys("gg");
+    s.keys(&"j".repeat(at));
+    s.keys("<CR><C-u>color: blue<CR>");
+    s.until("edited", |app| app.styles_all.iter().any(|l| l.text == "  color: blue;")).await;
+    s.keys("u");
+    s.until("undone", |app| app.styles_all.iter().any(|l| l.text == "  color: red;")).await;
+    s.keys("<Esc>e");
+    s.until("html", |app| app.in_editor()).await;
+    s.keys("<C-u><C-s>");
+    s.keys("<Esc><Esc>");
+    assert_eq!(s.app.dom.element_for(node), Some(node));
+    s.keys("dd");
+    s.until("removed", |app| !app.dom.contains(node) && app.status.contains("지웠습니다")).await;
+    s.keys("u");
+    s.until("restored", |app| app.dom.rows().iter().any(|r| r.label.contains("안쪽 글"))).await;
+
+    // iframe이 받은 본문은 그 프로세스에만 있다.
+    s.keys("3/data<CR><CR>");
+    s.until("body", |app| output(app).is_some_and(|t| t.contains("\"n\": 1"))).await;
+    s.keys("q4");
+    s.until("iframe file", |app| app.sources.iter().any(|r| r.url.ends_with("/inner"))).await;
+    s.keys("/inner<CR><CR>");
+    s.until("file", |app| output(app).is_some_and(|t| t.contains("안쪽 글"))).await;
+
+    s.keys("q");
+    s.js("out.remove()").await.unwrap();
+    s.until("gone", |app| !app.dom.rows().iter().any(|r| r.label.contains("#document"))).await;
+}
+
+#[tokio::test]
+async fn shows_same_origin_iframes() {
+    let (mut s, _) = Session::serve("<iframe src=/inner></iframe>", inner_routes()).await;
+    s.js_until("frames[0].document.readyState", "complete").await;
+    s.keys("1/iframe<CR>");
+    s.until("iframe", |app| app.dom.rows().iter().any(|r| r.label.contains("<iframe"))).await;
+    s.keys("/.box<CR>");
+    s.until("hit", |app| app.dom.rows().iter().any(|r| r.label.contains("안쪽 글"))).await;
+    s.js("frames[0].document.querySelector('.box').textContent = '바뀜'").await.unwrap();
+    s.until("live", |app| app.dom.rows().iter().any(|r| r.label.contains("바뀜"))).await;
+}
+
+const SCRIPT: &str = "function add(a, b) {
+  const sum = a + b;
+  return sum;
+}
+function outer(list) {
+  const user = { name: '철수', tags: list };
+  const total = add(list[0], list[1]);
+  return total + user.name.length;
+}";
+
+async fn with_script() -> (Session, u16) {
+    let routes: Vec<Route> = vec![("/app.js", "text/javascript", SCRIPT.into())];
+    Session::serve("<script src=/app.js></script>", routes).await
+}
+
+async fn open_script(s: &mut Session) {
+    s.keys("4");
+    s.until("files", |app| app.sources.iter().any(|r| r.url.ends_with("/app.js"))).await;
+    s.keys("/app.js<CR><CR>");
+    s.until("code", |app| app.code().is_some()).await;
+}
+
+fn stopped(app: &App) -> Option<usize> {
+    app.code().and_then(|code| app.paused_in(code)).map(|(line, _)| line + 1)
+}
+
+fn variable(app: &App, name: &str) -> Option<String> {
+    let found = app.debugger.variables.iter().find(|v| v.property.name == name);
+    found.map(|v| v.property.value.clone())
+}
+
+#[tokio::test]
+async fn debugs_with_breakpoints() {
+    let (mut s, _) = with_script().await;
+    open_script(&mut s).await;
+    s.keys("jb");
+    s.until("breakpoint", |app| app.debugger.breakpoints.len() == 1).await;
+    assert_eq!((s.app.debugger.breakpoints[0].line, s.app.debugger.breakpoints[0].bound), (1, true));
+
+    s.keys("q2iouter([3, 4])<CR>");
+    s.until("pause", |app| stopped(app) == Some(2) && variable(app, "a").is_some()).await;
+    assert_eq!((variable(&s.app, "a").unwrap(), variable(&s.app, "b").unwrap()), ("3".into(), "4".into()));
+    s.keys("J");
+    s.until("step", |app| stopped(app) == Some(3) && variable(app, "sum").as_deref() == Some("7")).await;
+
+    // 멈춘 자리의 변수를 콘솔에서 쓴다.
+    s.keys("ia + sum<CR><Esc>");
+    s.until("evaluated", |app| app.console.iter().any(|e| e.text == "10")).await;
+
+    // 부른 함수의 변수를 본다.
+    s.keys("4s");
+    s.until("code", |app| stopped(app) == Some(3)).await;
+    s.keys("ggjj<CR>");
+    s.until("outer", |app| stopped(app) == Some(7) && variable(app, "user").is_some()).await;
+    s.keys("c");
+    s.until("finished", |app| app.debugger.paused().is_none()).await;
+    s.until("result", |app| app.console.iter().any(|e| e.level == Level::Output && e.text == "9")).await;
+
+    // 조건이 맞을 때만 멈춘다.
+    s.keys("4");
+    if s.app.code().is_none() {
+        open_script(&mut s).await;
+    }
+    s.keys("ggjBa === 5<CR>");
+    s.until("condition", |app| app.debugger.breakpoints.iter().any(|b| b.condition == "a === 5")).await;
+    assert_eq!(s.app.debugger.breakpoints.len(), 1);
+    assert_eq!(s.js("outer([1, 1])").await.unwrap(), "4");
+    s.keys("2iouter([5, 1])<CR>");
+    s.until("conditional pause", |app| stopped(app) == Some(2)).await;
+    // 멈춘 채로 새로고침해도 풀린다. 중단점은 남는다.
+    s.keys("r");
+    s.until("reloaded", |app| app.debugger.paused().is_none() && finished(app, "/app.js")).await;
+    s.js_until("document.readyState", "complete").await;
+    s.keys("2iouter([5, 1])<CR>");
+    s.until("pause after reload", |app| stopped(app) == Some(2)).await;
+    s.keys("b");
+    s.keys("c");
+    s.until("released", |app| app.debugger.paused().is_none()).await;
+    assert_eq!(s.js("outer([5, 1])").await.unwrap(), "8");
+}
+
+#[tokio::test]
+async fn stops_at_debugger_statements_and_exceptions() {
+    let html = "<p>x</p>\n<script>\nfunction stop() {\n  let inside = 1;\n  debugger;\n  return inside;\n}\n</script>";
+    let mut s = Session::open(html).await;
+    s.keys("2istop()<CR>");
+    s.until("inline pause", |app| stopped(app) == Some(5) && variable(app, "inside").is_some()).await;
+    assert!(output(&s.app).unwrap().starts_with("<p>x</p>"), "shows the whole document");
+    s.keys("c");
+    s.until("finished", |app| app.console.iter().any(|e| e.level == Level::Output && e.text == "1")).await;
+    s.keys(":breakpoints off<CR>");
+    assert_eq!(s.js("stop()").await.unwrap(), "1");
+    s.keys("1:breakpoints on<CR>:catch on<CR>");
+    s.keys("2isetTimeout(() => nope(), 0)<CR><Esc>");
+    s.until("exception", |app| app.debugger.paused().is_some_and(|p| p.reason.contains("nope"))).await;
+    s.keys("c");
+    s.until("running", |app| app.debugger.paused().is_none()).await;
+}
+
+#[tokio::test]
+async fn a_paused_page_runs_again_when_vdev_leaves() {
+    let mut s = Session::open("<script>function stop() { debugger; window.after = 1 }</script>").await;
+    let target = s.app.target.clone().unwrap();
+    s.keys("2isetTimeout(stop, 0)<CR>");
+    s.until("pause", |app| app.debugger.paused().is_some()).await;
+    s.attach(target).await;
+    s.js_until("window.after", "1").await;
+}
+
+#[tokio::test]
+async fn breakpoints_work_in_cross_origin_iframes() {
+    let inner = "<script src=/app.js></script><script>setInterval(() => add(1, 2), 50)</script>";
+    let routes: Vec<Route> = vec![
+        ("/app.js", "text/javascript", SCRIPT.into()),
+        ("/inner", "text/html; charset=utf-8", inner.into()),
+    ];
+    let (mut s, _) = Session::serve(OUTSIDE, routes).await;
+    s.until("iframe script", |app| finished(app, "/app.js")).await;
+    s.js_until("document.readyState", "complete").await;
+    open_script(&mut s).await;
+    s.keys("jb");
+    s.until("pause", |app| stopped(app) == Some(2) && variable(app, "b").as_deref() == Some("2")).await;
+    // iframe만 멈추고 페이지는 계속 돈다.
+    s.keys("J");
+    s.until("step", |app| stopped(app) == Some(3)).await;
+    s.js("out.remove()").await.ok();
+    s.until("alive", |app| app.target.is_some()).await;
+}
+
+#[tokio::test]
+async fn edited_files_survive_a_reload() {
+    let routes: Vec<Route> = vec![
+        ("/app.js", "text/javascript", "window.name2 = 'old';".into()),
+        ("/a.css", "text/css", "p { color: red }".into()),
+    ];
+    let html = "<link rel=stylesheet href=/a.css><p>x</p><script src=/app.js></script>";
+    let (mut s, _) = Session::serve(html, routes).await;
+    open_script(&mut s).await;
+    s.keys("e<C-u><C-e>");
+    for _ in 0.."window.name2 = 'old';".len() {
+        s.update(Msg::Key { key: KeyEvent::from(KeyCode::Delete), burst: false });
+    }
+    s.keys("window.name2 = '새것';<C-s>");
+    s.keys("r");
+    s.js_until("window.name2", "새것").await;
+
+    s.keys("4");
+    s.until("list", |app| app.sources.iter().any(|r| r.url.ends_with("/a.css"))).await;
+    s.keys("/a.css<CR>e");
+    s.until("editor", |app| app.in_editor()).await;
+    s.keys("p { margin: 7px } <C-s>");
+    s.js_until("getComputedStyle(document.querySelector('p')).margin", "7px").await;
+    s.keys("r");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    s.js_until("document.readyState + getComputedStyle(document.querySelector('p')).margin", "complete7px")
+        .await;
+
+    s.keys("4");
+    s.keys("/app.js<CR>dd");
+    s.keys("r");
+    s.js_until("window.name2", "old").await;
+}
+
+#[tokio::test]
+async fn intercepts_requests() {
+    let routes: Vec<Route> =
+        vec![("/api", "application/json", "{\"v\":1}".into()), ("/other", "text/plain", "other".into())];
+    let (mut s, _) = Session::serve("", routes).await;
+    let get = "await fetch('/api').then(r => r.text(), e => 'failed')";
+    assert_eq!(s.js(get).await.unwrap(), "{\"v\":1}");
+    s.keys("3/api<CR>x");
+    s.js_until(get, "failed").await;
+    s.keys("3Nx");
+    s.js_until(get, "{\"v\":1}").await;
+
+    // 응답을 바꾼다.
+    s.keys("3Ge");
+    s.until("answer", |app| app.in_editor()).await;
+    assert!(s.app.prompt.text().starts_with("200\n") && s.app.prompt.text().ends_with("\"v\": 1\n}"));
+    s.keys("<C-e><C-u>418<C-s>");
+    s.js_until(
+        "await fetch('/api').then(r => r.status + (r.headers.get('content-type') || ''))",
+        "418application/json",
+    )
+    .await;
+    assert!(s.app.network.entries().iter().any(|r| r.answered && r.http_status == Some(418)));
+    s.keys(":rules<CR>dd<Esc>");
+
+    // 멈춘 요청을 다른 주소로 보낸다.
+    s.keys("3Gb");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    s.keys("2ifetch('/api').then(r => r.text()).then(t => window.got = t); 0<CR><Esc>");
+    s.until("held", |app| !app.intercept.held.is_empty()).await;
+    s.keys("3Ge");
+    assert!(s.app.in_editor(), "{}", s.app.status);
+    s.keys("<C-e><C-u>");
+    let (_, port) = s.app.target.as_ref().unwrap().url.trim_end_matches('/').rsplit_once(':').unwrap();
+    let line = format!("GET http://127.0.0.1:{port}/other<C-s>");
+    s.keys(&line);
+    s.js_until("window.got", "other").await;
+}
+
+#[tokio::test]
+async fn emulates_and_takes_screenshots() {
+    let mut s = Session::open("<meta name=viewport content='width=device-width'>").await;
+    s.keys(":device mobile<CR>");
+    s.js_until("innerWidth + ' ' + navigator.maxTouchPoints", "390 1").await;
+    s.keys(":device off<CR>:throttle offline<CR>");
+    s.js_until("await fetch('/').then(() => 'ok', () => 'offline')", "offline").await;
+    s.keys(":throttle off<CR>");
+    s.js_until("await fetch('/').then(() => 'ok', () => 'offline')", "ok").await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.png");
+    s.keys(&format!(":shot {}<CR>", path.display()));
+    s.until("shot", |app| app.status.contains("썼습니다")).await;
+    assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG"));
+    s.keys("1");
+    s.until("selected", |app| app.dom.element_for(app.dom.selected).is_some()).await;
+    s.js_until("$0.tagName", "HTML").await;
+}
+
+#[tokio::test]
+async fn records_messages() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(Ok(message)) = socket.next().await {
+            let reply = format!("받음 {message}");
+            socket.send(reply.into()).await.unwrap();
+        }
+    });
+    let routes: Vec<Route> = vec![("/events", "text/event-stream", "data: 소식\n\n".into())];
+    let (mut s, _) = Session::serve("", routes).await;
+    s.js(&format!("w = new WebSocket('ws://127.0.0.1:{port}/'); w.onopen = () => w.send('안녕'); 0"))
+        .await
+        .unwrap();
+    s.until("echo", |app| app.network.entries().iter().any(|r| r.messages.len() == 2)).await;
+    s.keys("3/ws:<CR><CR>");
+    let shown = output(&s.app).unwrap();
+    assert!(shown.contains("↑ 안녕\n↓ 받음 안녕") && shown.contains("101"), "{shown}");
+    s.js("e = new EventSource('/events'); e.onmessage = () => e.close(); 0").await.unwrap();
+    let got = |app: &App| app.network.entries().iter().any(|r| r.messages.iter().any(|m| m.text == "소식"));
+    s.until("event", got).await;
+}
+
+#[tokio::test]
+async fn breaks_inside_minified_lines_and_edited_pages() {
+    let filler = "0,".repeat(60);
+    let text =
+        format!("function a(){{[{filler}0];return 1}}function b(){{[{filler}0];let inside=2;return inside}}");
+    let html = "<h1>old</h1><script src=/min.js></script>";
+    let (mut s, _) = Session::serve(html, vec![("/min.js", "text/javascript", text.into())]).await;
+    s.keys("4");
+    s.until("files", |app| app.sources.iter().any(|r| r.url.ends_with("/min.js"))).await;
+    s.keys("/min.js<CR><CR>");
+    s.until("code", |app| app.code().is_some_and(|c| c.rows.len() > 2)).await;
+    s.keys("/let inside<CR>b");
+    s.until("breakpoint", |app| app.debugger.breakpoints.len() == 1).await;
+    assert!(s.app.debugger.breakpoints[0].column > 200);
+    s.keys("q2ia(); b()<CR>");
+    s.until("pause", |app| stopped(app) == Some(1) && variable(app, "inside").is_some()).await;
+    s.keys("c");
+    s.until("running", |app| app.debugger.paused().is_none()).await;
+
+    s.keys("q4gge");
+    s.until("editor", |app| app.in_editor()).await;
+    s.keys("<h2>new</h2><C-s>r");
+    s.js_until(
+        "document.querySelector('h2')?.textContent + document.querySelector('h1')?.textContent",
+        "newold",
+    )
+    .await;
 }

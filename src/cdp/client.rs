@@ -276,6 +276,20 @@ impl Client {
         self.0.connection.call(Some(&self.0.id), method, params, on_reply);
     }
 
+    /// 이 탭에 딸린 세션을 등록한다. 첫 이벤트를 놓치지 않게 `Target.attachedToTarget`을 받은 자리에서 부른다.
+    pub fn adopt(
+        &self,
+        session: &str,
+        on_event: impl Fn(CdpEvent) + Send + Sync + 'static,
+        on_close: impl FnOnce(String) + Send + 'static,
+    ) -> Client {
+        let connection = self.0.connection.clone();
+        if let Some(open) = connection.0.state.lock().as_mut() {
+            open.sessions.insert(session.into(), (Arc::new(on_event), Box::new(on_close)));
+        }
+        Client(Arc::new(Session { connection, id: session.into() }))
+    }
+
     pub fn close(&self) {
         self.0.close();
     }

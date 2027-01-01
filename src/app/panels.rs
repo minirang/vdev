@@ -36,9 +36,14 @@ pub fn resources(tree: &Value) -> Vec<Resource> {
         }
         frames.extend(list(&node["childFrames"]).iter().rev());
     }
-    let order = |kind: &str| ["Document", "Script", "Stylesheet"].iter().position(|k| *k == kind);
-    out.sort_by_key(|r| order(&r.kind));
+    sort_resources(&mut out);
     out
+}
+
+/// 문서, 스크립트, 스타일시트 순서.
+pub fn sort_resources(list: &mut [Resource]) {
+    let order = |kind: &str| ["Document", "Script", "Stylesheet"].iter().position(|k| *k == kind);
+    list.sort_by_key(|r| order(&r.kind));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

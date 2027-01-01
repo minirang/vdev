@@ -1,4 +1,5 @@
 use super::SearchState;
+use super::code::Code;
 use super::network::{Headers, RequestEntry, Status};
 use crate::cdp::browser::Target;
 use crate::text::{human_size, pretty_json, wrap};
@@ -8,6 +9,8 @@ const MAX_TEXT: usize = 1 << 20;
 
 /// 이보다 큰 JSON은 들여쓰지 않는다. 그동안 화면이 멈추기 때문이다.
 const MAX_JSON: usize = 2 << 20;
+
+const MAX_MESSAGES: usize = 200;
 
 pub enum Popup {
     Tabs {
@@ -28,6 +31,18 @@ pub enum Popup {
         cursor: usize,
         top: usize,
         search: Option<SearchState>,
+    },
+    /// Sources에서 연 파일.
+    Code(Box<Code>),
+    /// 호출 스택과 변수, 중단점. 줄은 `Debugger::rows`에 있다.
+    Debug {
+        cursor: usize,
+        top: usize,
+    },
+    /// 요청 가로채기 규칙.
+    Rules {
+        cursor: usize,
+        top: usize,
     },
 }
 
@@ -56,37 +71,18 @@ pub struct Pager {
     pub search: Option<SearchState>,
     /// 검색으로 찾은 줄.
     pub hit: Option<usize>,
-    /// 소스 코드처럼 줄 번호를 붙인다.
-    numbered: bool,
 }
 
 impl Pager {
     pub fn new(text: String, width: usize) -> Pager {
-        let mut pager =
-            Pager { text, lines: Vec::new(), scroll: 0, search: None, hit: None, numbered: false };
+        let mut pager = Pager { text, lines: Vec::new(), scroll: 0, search: None, hit: None };
         pager.layout(width);
         pager
     }
 
-    pub fn numbered(mut self, width: usize) -> Pager {
-        self.numbered = true;
-        self.layout(width);
-        self
-    }
-
     pub fn layout(&mut self, width: usize) {
         let shown = &self.text[..self.text.floor_char_boundary(MAX_TEXT)];
-        self.lines = if self.numbered {
-            let digits = (shown.split('\n').count().ilog10() + 1).max(3) as usize;
-            let number = |(n, line): (usize, &str)| {
-                let parts = wrap(line, width.saturating_sub(digits + 3).max(1)).into_iter().enumerate();
-                let gutter = move |i| if i == 0 { (n + 1).to_string() } else { String::new() };
-                parts.map(move |(i, part)| format!("{:>digits$} │ {part}", gutter(i))).collect::<Vec<_>>()
-            };
-            shown.split('\n').enumerate().flat_map(number).collect()
-        } else {
-            wrap(shown, width)
-        };
+        self.lines = wrap(shown, width);
         if shown.len() < self.text.len() {
             self.lines.push("… 나머지는 생략했습니다. :w 파일로 전체를 저장할 수 있습니다".into());
         }
@@ -128,6 +124,9 @@ pub fn next_hit(hits: &[usize], from: Option<usize>, forward: bool) -> Option<us
 /// 본문을 가져올 수 없는 요청이면 그 이유.
 pub fn missing_body(request: &RequestEntry) -> Option<String> {
     match &request.state {
+        _ if !request.messages.is_empty() || request.kind == "WebSocket" => {
+            Some("위의 메시지가 전부입니다".into())
+        }
         Status::Pending => Some("응답을 기다리는 중입니다".into()),
         Status::Failed(error) => Some(format!("요청이 실패했습니다: {error}")),
         Status::Done if request.redirected => Some("리다이렉트 응답에는 본문이 없습니다".into()),
@@ -153,6 +152,18 @@ pub fn describe(request: &RequestEntry, body: &BodyState) -> String {
     let sent = request.post_data.clone().unwrap_or_default();
     section("요청 본문", pretty_json(&sent).unwrap_or(sent));
     section("응답 헤더", header_lines(&request.response_headers));
+    let messages = request.messages.iter().rev().take(MAX_MESSAGES).rev();
+    let messages: Vec<_> =
+        messages.map(|m| format!("{} {}", if m.sent { "↑" } else { "↓" }, m.text)).collect();
+    let hidden = request.dropped + request.messages.len() - messages.len();
+    let title = match hidden {
+        0 => "메시지".into(),
+        _ => format!("메시지 (앞의 {hidden}개 생략)"),
+    };
+    section(&title, messages.join("\n"));
+    if request.kind == "WebSocket" {
+        return out;
+    }
     let body = match body {
         BodyState::Waiting => missing_body(request).unwrap_or_default(),
         BodyState::Loading => "본문을 가져오는 중입니다".into(),

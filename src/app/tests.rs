@@ -81,6 +81,7 @@ fn press(app: &mut App, input: &str, burst: bool) -> Vec<Effect> {
             ("<BS>", KeyEvent::from(KeyCode::Backspace)),
             ("<Tab>", KeyEvent::from(KeyCode::Tab)),
             ("<C-c>", KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            ("<C-e>", KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL)),
             ("<C-d>", KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)),
             ("<C-u>", KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
             ("<C-a>", KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
@@ -115,7 +116,7 @@ fn only_direct_enter_runs_shell() {
     assert_eq!(app.update(Msg::Paste("sh`ls`\r\n".into())), []);
     assert!(app.status.contains("Enter"), "{}", app.status);
     assert!(app.console.is_empty());
-    assert_eq!(keys(&mut app, "<CR>"), [Effect::Eval("sh`ls`\n".into())]);
+    assert_eq!(keys(&mut app, "<CR>"), [eval("sh`ls`\n")]);
 }
 
 #[test]
@@ -315,10 +316,14 @@ fn opens_console_entries() {
     assert_eq!(pager(&app).lines, ["{}"]);
 }
 
+fn eval(source: &str) -> Effect {
+    Effect::Eval { source: source.into(), frame: None }
+}
+
 fn pager(app: &App) -> &Pager {
     match app.popup.as_ref().unwrap() {
         Popup::Request { pager, .. } | Popup::Output { pager } => pager,
-        Popup::Tabs { .. } | Popup::Styles { .. } => panic!("expected a pager"),
+        _ => panic!("expected a pager"),
     }
 }
 
@@ -517,7 +522,7 @@ fn recalls_history() {
 fn one_evaluation_at_a_time() {
     let mut app = app();
     keys(&mut app, "2");
-    assert_eq!(keys(&mut app, "i1<CR>"), [Effect::Eval("1".into())]);
+    assert_eq!(keys(&mut app, "i1<CR>"), [eval("1")]);
     assert!(app.running);
     assert_eq!(keys(&mut app, "2<CR>"), []);
     assert_eq!(app.prompt.text(), "2");
@@ -854,11 +859,17 @@ fn shows_source_files_with_line_numbers() {
     keys(&mut app, "4");
     let file = Resource { frame: "t".into(), url: "http://a/x.js".into(), kind: "Script".into(), size: 1 };
     done(&mut app, Outcome::Sources(Ok(vec![file.clone()])));
-    let item = ExportItem::Resource { resource: file.clone(), sheet: None, request: None };
-    assert_eq!(keys(&mut app, "<CR>"), [Effect::Export { item, to: Destination::Popup }]);
-    done(&mut app, Outcome::Exported(Ok(Exported::Output("a\nb".into()))));
-    assert_eq!(pager(&app).lines, ["  1 │ a", "  2 │ b"]);
-    assert_eq!(keys(&mut app, "yy"), export(ExportItem::Text("a\nb".into())), "copies without the numbers");
+    let item = ExportItem::Resource {
+        resource: file.clone(),
+        script: None,
+        sheet: None,
+        request: None,
+        edited: None,
+    };
+    assert_eq!(keys(&mut app, "<CR>"), [Effect::LoadCode(item.clone())]);
+    done(&mut app, Outcome::Code { item, result: Ok("a\nb".into()) });
+    assert_eq!(app.code().unwrap().rows.len(), 2);
+    assert_eq!(keys(&mut app, "yy"), export(ExportItem::Text("a\nb".into())));
 }
 
 #[test]
@@ -1023,10 +1034,10 @@ fn edits_html() {
     edited(&mut app, effects);
     assert_eq!(app.dom.selected, 30);
     assert!(app.status.contains('u'), "{}", app.status);
-    assert_eq!(keys(&mut app, "u"), [Effect::Edit(Edit::Undo)]);
+    assert_eq!(keys(&mut app, "u"), [Effect::Edit(Edit::Undo(0))]);
     assert_eq!(keys(&mut app, "u"), []);
     assert!(app.status_is_error);
-    assert_eq!(keys(&mut app, "<C-r>"), [Effect::Edit(Edit::Redo)]);
+    assert_eq!(keys(&mut app, "<C-r>"), [Effect::Edit(Edit::Redo(0))]);
 }
 
 #[test]
@@ -1234,13 +1245,19 @@ fn open_files_and_the_file_list_follow_the_page() {
     event(&mut app, "CSS.styleSheetAdded", header);
     assert_eq!(app.update(Msg::Tick), [Effect::LoadSources]);
     done(&mut app, Outcome::Sources(Ok(vec![file.clone()])));
-    let item = ExportItem::Resource { resource: file, sheet: Some("s".into()), request: None };
-    assert_eq!(keys(&mut app, "<CR>"), [Effect::Export { item: item.clone(), to: Destination::Popup }]);
-    done(&mut app, Outcome::Exported(Ok(Exported::Output("a".into()))));
+    let item = ExportItem::Resource {
+        resource: file,
+        script: None,
+        sheet: Some("s".into()),
+        request: None,
+        edited: None,
+    };
+    assert_eq!(keys(&mut app, "<CR>"), [Effect::LoadCode(item.clone())]);
+    done(&mut app, Outcome::Code { item: item.clone(), result: Ok("a".into()) });
     let effects = event(&mut app, "CSS.styleSheetChanged", json!({ "styleSheetId": "s" }));
     assert_eq!(effects, [Effect::Refresh(item.clone())]);
     done(&mut app, Outcome::Refreshed { item, result: Ok("b".into()) });
-    assert_eq!(pager(&app).lines, ["  1 │ b"]);
+    assert_eq!(app.code().unwrap().text, "b");
 }
 
 #[test]
@@ -1334,4 +1351,334 @@ fn a_reload_never_leaves_an_old_node_number_in_use() {
     assert!(!refreshes(&app.update(Msg::Tick)));
     let effects = done(&mut app, Outcome::Restored(Some(7)));
     assert!(effects.contains(&Effect::Refresh(ExportItem::OuterHtml(7))), "{effects:?}");
+}
+
+#[test]
+fn a_reload_forgets_old_style_sheets() {
+    let mut app = app();
+    let added = |id: &str| json!({ "header": { "styleSheetId": id, "sourceURL": "http://a/x.css" } });
+    event(&mut app, "CSS.styleSheetAdded", added("old"));
+    event(&mut app, "Page.frameNavigated", json!({ "frame": { "url": "http://a/" } }));
+    event(&mut app, "CSS.styleSheetAdded", added("new"));
+    assert_eq!(app.sheets.keys().collect::<Vec<_>>(), ["new"]);
+}
+
+#[test]
+fn a_page_with_inline_styles_opens_as_html() {
+    let mut app = app();
+    let header = json!({ "header": { "styleSheetId": "s", "sourceURL": "http://a/" } });
+    event(&mut app, "CSS.styleSheetAdded", header);
+    keys(&mut app, "4");
+    let page = Resource { frame: "t".into(), url: "http://a/".into(), kind: "Document".into(), size: 0 };
+    done(&mut app, Outcome::Sources(Ok(vec![page])));
+    let effects = keys(&mut app, "<CR>");
+    assert!(
+        matches!(&effects[..], [Effect::LoadCode(ExportItem::Resource { sheet: None, .. })]),
+        "{effects:?}"
+    );
+}
+
+// --- 디버거 ---
+
+fn script(app: &mut App, id: &str, url: &str) {
+    event(
+        app,
+        "Debugger.scriptParsed",
+        json!({ "scriptId": id, "url": url, "startLine": 0, "startColumn": 0 }),
+    );
+}
+
+fn js_file() -> Resource {
+    Resource { frame: "t".into(), url: "http://a/x.js".into(), kind: "Script".into(), size: 1 }
+}
+
+/// `x.js`를 열어 둔 화면.
+fn with_code(width: u16) -> App {
+    let mut app = app();
+    app.update(Msg::Resize(width, 24));
+    script(&mut app, "7", "http://a/x.js");
+    keys(&mut app, "4");
+    done(&mut app, Outcome::Sources(Ok(vec![js_file()])));
+    let effects = keys(&mut app, "<CR>");
+    let [Effect::LoadCode(item)] = &effects[..] else { panic!("{effects:?}") };
+    assert!(matches!(item, ExportItem::Resource { script: Some(id), .. } if id == "7"));
+    done(
+        &mut app,
+        Outcome::Code { item: item.clone(), result: Ok("function f() {\n  let a = 1;\n}".into()) },
+    );
+    app
+}
+
+fn pause(app: &mut App, line: usize) -> Vec<Effect> {
+    let scope =
+        |kind: &str, id: &str| json!({ "type": kind, "object": { "type": "object", "objectId": id } });
+    let frame = |id: &str, name: &str, line: usize| {
+        json!({ "callFrameId": id, "functionName": name, "location": { "scriptId": "7", "lineNumber": line,
+            "columnNumber": 2 }, "scopeChain": [scope("local", id), scope("global", "g")] })
+    };
+    let frames = json!([frame("top", "f", line), frame("outer", "", 2)]);
+    event(app, "Debugger.paused", json!({ "callFrames": frames, "reason": "other", "hitBreakpoints": ["b"] }))
+}
+
+fn breakpoint(id: &str, line: usize) -> Breakpoint {
+    Breakpoint { id: id.into(), url: "http://a/x.js".into(), line, bound: true, ..Breakpoint::default() }
+}
+
+#[test]
+fn sets_and_removes_breakpoints() {
+    let mut app = with_code(80);
+    let wanted = Breakpoint { id: String::new(), bound: false, ..breakpoint("", 1) };
+    assert_eq!(keys(&mut app, "jb"), [Effect::SetBreakpoint(wanted)]);
+    done(&mut app, Outcome::Breakpoint(Ok(breakpoint("b", 1))));
+    assert!(app.status.contains("2번째 줄"), "{}", app.status);
+    let effects = done(&mut app, Outcome::Breakpoint(Ok(breakpoint("b2", 1))));
+    assert_eq!(effects, [Effect::RemoveBreakpoint("b2".into())], "slid onto an existing breakpoint");
+    assert_eq!(press(&mut app, "b", true), [], "a paste must not change breakpoints");
+
+    let effects = keys(&mut app, "Ba > 1<CR>");
+    let changed = Breakpoint { id: String::new(), condition: "a > 1".into(), ..breakpoint("", 1) };
+    assert_eq!(effects, [Effect::RemoveBreakpoint("b".into()), Effect::SetBreakpoint(changed)]);
+    done(&mut app, Outcome::Breakpoint(Ok(breakpoint("c", 1))));
+    assert_eq!(keys(&mut app, "b"), [Effect::RemoveBreakpoint("c".into())]);
+    assert!(app.debugger.breakpoints.is_empty());
+
+    done(&mut app, Outcome::Breakpoint(Ok(breakpoint("e", 1))));
+    assert_eq!(keys(&mut app, "sdd"), [Effect::RemoveBreakpoint("e".into())]);
+    assert!(matches!(app.popup, Some(Popup::Code(_))), "an empty panel closes");
+
+    // 다른 탭에 연결해도 중단점은 남는다.
+    done(&mut app, Outcome::Breakpoint(Ok(breakpoint("d", 1))));
+    app.attach(target("u"));
+    let effects = done(&mut app, Outcome::Attached(target("u")));
+    assert_eq!(effects[..2], [Effect::LoadDocument, Effect::SetBreakpoint(breakpoint("d", 1))]);
+}
+
+#[test]
+fn a_pause_shows_the_code_and_variables() {
+    let mut app = with_code(80);
+    keys(&mut app, "1");
+    let effects = pause(&mut app, 1);
+    let local = Effect::LoadProperties { object: "top".into(), path: "Local".into() };
+    assert!(effects.contains(&local) && app.view == View::Sources, "{effects:?}");
+    let item = effects.iter().find_map(|e| match e {
+        Effect::LoadCode(item) => Some(item.clone()),
+        _ => None,
+    });
+    let text = "function f() {\n  let a = 1;\n}".to_string();
+    done(&mut app, Outcome::Code { item: item.unwrap(), result: Ok(text) });
+    assert_eq!((app.code().unwrap().cursor, app.paused_in(app.code().unwrap())), (1, Some((1, 2))));
+
+    let list = vec![Property { name: "a".into(), value: "{b: 1}".into(), object: Some("o".into()) }];
+    done(&mut app, Outcome::Properties { object: "top".into(), path: "Local".into(), list: list.clone() });
+    done(&mut app, Outcome::Properties { object: "top".into(), path: "Local".into(), list: list.clone() });
+    let names = |app: &App| {
+        app.debugger.variables.iter().map(|v| (v.depth, v.property.name.clone())).collect::<Vec<_>>()
+    };
+    let want = [(0, "Local".into()), (1, "a".into()), (0, "Global".into())];
+    assert_eq!(names(&app), want, "a repeated answer adds nothing");
+    // 제목, 스택 둘, 제목, Local, a
+    let effects = keys(&mut app, "sjjjj<CR>");
+    assert_eq!(effects, [Effect::LoadProperties { object: "o".into(), path: "Local/a".into() }]);
+    assert_eq!(keys(&mut app, "h"), []);
+    assert_eq!(names(&app), want);
+
+    // 바깥 함수를 고르면 그 자리의 변수를 받고 코드로 간다.
+    let effects = keys(&mut app, "ggjj<CR>");
+    assert!(
+        effects.contains(&Effect::LoadProperties { object: "outer".into(), path: "Local".into() }),
+        "{effects:?}"
+    );
+    assert_eq!(app.paused_in(app.code().unwrap()), Some((2, 2)));
+    assert_eq!(keys(&mut app, "ia<CR>"), [Effect::Eval { source: "a".into(), frame: Some("outer".into()) }]);
+}
+
+#[test]
+fn steps_and_continues() {
+    let mut app = with_code(80);
+    assert!(keys(&mut app, "c").is_empty() && app.status_is_error);
+    pause(&mut app, 1);
+    let step = |step| Effect::Step { session: 0, step };
+    assert_eq!(keys(&mut app, "J"), [step(Step::Over)]);
+    assert_eq!(keys(&mut app, "J"), [], "one step at a time");
+    event(&mut app, "Debugger.resumed", json!({}));
+    assert!(app.debugger.paused().is_some(), "the pane does not flicker between steps");
+    pause(&mut app, 2);
+    assert_eq!(app.code().unwrap().cursor, 2);
+    assert_eq!(keys(&mut app, "L"), [step(Step::Into)]);
+    event(&mut app, "Debugger.resumed", json!({}));
+    app.update(Msg::Tick);
+    assert!(app.debugger.paused().is_none() && app.debugger.variables.is_empty());
+    pause(&mut app, 1);
+    assert_eq!(keys(&mut app, "H"), [step(Step::Out)]);
+    pause(&mut app, 1);
+    assert_eq!(keys(&mut app, "c"), [step(Step::Continue)]);
+    event(&mut app, "Debugger.resumed", json!({}));
+    assert!(app.debugger.paused().is_none());
+
+    // 멈춘 채로 새로고침하면 `resumed`가 오지 않는다.
+    pause(&mut app, 1);
+    event(&mut app, "Runtime.executionContextsCleared", json!({}));
+    assert!(app.debugger.paused().is_none());
+}
+
+#[test]
+fn the_console_works_while_its_own_code_is_paused() {
+    let mut app = with_code(80);
+    assert_eq!(keys(&mut app, "q2if()<CR>"), [eval("f()")]);
+    pause(&mut app, 1);
+    assert_eq!((app.view, app.mode, app.running), (View::Sources, Mode::Normal, false));
+    assert_eq!(keys(&mut app, "ia<CR>"), [Effect::Eval { source: "a".into(), frame: Some("top".into()) }]);
+    done(&mut app, Outcome::Evaluated(Ok(ConsoleEntry::new(Level::Output, "1"))));
+    event(&mut app, "Debugger.resumed", json!({}));
+    done(&mut app, Outcome::Evaluated(Ok(ConsoleEntry::new(Level::Output, "끝"))));
+    assert!(app.console.iter().any(|e| e.text == "1") && app.console.iter().any(|e| e.text == "끝"));
+}
+
+#[test]
+fn a_pause_does_not_interrupt_typing() {
+    let mut app = with_code(80);
+    keys(&mut app, "q2iabc");
+    pause(&mut app, 1);
+    assert_eq!((app.view, app.prompt.text()), (View::Console, "abc"));
+    assert!(app.status.contains("x.js:2"), "{}", app.status);
+}
+
+// --- 가로채기 ---
+
+fn paused_request(app: &mut App, id: &str, url: &str, method: &str) -> Vec<Effect> {
+    let request = json!({ "url": url, "method": method, "headers": { "A": "1" }, "postData": "x" });
+    event(
+        app,
+        "Fetch.requestPaused",
+        json!({ "requestId": format!("i{id}"), "networkId": id, "request": request }),
+    )
+}
+
+#[test]
+fn blocks_stops_and_edits_requests() {
+    let mut app = app();
+    keys(&mut app, "3");
+    request(&mut app, "1", "http://a/api?x=1");
+    assert_eq!(keys(&mut app, "x"), [Effect::SetRules(vec!["http://a/api\\?x=1".into()])]);
+    let block = Effect::Answer { id: "i1".into(), verdict: Verdict::Block };
+    assert_eq!(paused_request(&mut app, "1", "http://a/api?x=1", "GET"), [block]);
+    assert_eq!(keys(&mut app, "x"), [Effect::SetRules(vec![])]);
+
+    keys(&mut app, "b");
+    assert_eq!(paused_request(&mut app, "1", "http://a/api?x=1", "POST"), []);
+    assert!(app.intercept.is_held("1") && app.badges().len() == 2);
+    assert_eq!(keys(&mut app, "e"), []);
+    assert_eq!(app.prompt.text(), "POST http://a/api?x=1\nA: 1\n\nx");
+    // 첫 줄 끝에 글자를 더한다.
+    let effects = keys(&mut app, "<C-e>2<C-s>");
+    let changes = intercept::Changes { url: Some("http://a/api?x=12".into()), ..Default::default() };
+    assert_eq!(effects, [Effect::Answer { id: "i1".into(), verdict: Verdict::Continue(changes) }]);
+
+    paused_request(&mut app, "1", "http://a/api?x=1", "GET");
+    let pass = Verdict::Continue(Default::default());
+    assert_eq!(keys(&mut app, "c"), [Effect::Answer { id: "i1".into(), verdict: pass.clone() }]);
+    paused_request(&mut app, "1", "http://a/api?x=1", "GET");
+    assert_eq!(keys(&mut app, "dd"), [Effect::Answer { id: "i1".into(), verdict: Verdict::Block }]);
+    paused_request(&mut app, "1", "http://a/api?x=1", "GET");
+    event(&mut app, "Network.loadingFailed", json!({ "requestId": "1", "timestamp": 2.0, "errorText": "x" }));
+    assert!(app.intercept.held.is_empty(), "the page gave up");
+    let other = paused_request(&mut app, "9", "http://a/other", "GET");
+    assert_eq!(other, [Effect::Answer { id: "i9".into(), verdict: pass }], "never leaves a request hanging");
+}
+
+#[test]
+fn replaces_responses() {
+    let mut app = app();
+    keys(&mut app, "3");
+    request(&mut app, "1", "http://a/api#x");
+    finish(&mut app, "1");
+    let effects = keys(&mut app, "e");
+    let [Effect::LoadAnswer(entry)] = &effects[..] else { panic!("{effects:?}") };
+    let text = intercept::answer_text(entry, "{\"a\":1}");
+    assert_eq!(text, "200\nX-A: 1\n\n{\n  \"a\": 1\n}");
+    done(&mut app, Outcome::Answer { url: "http://a/api".into(), result: Ok(text) });
+    let effects = keys(&mut app, "<C-e><BS>4<C-s>");
+    assert_eq!(effects, [Effect::SetRules(vec!["http://a/api".into()])]);
+    let effects = paused_request(&mut app, "1", "http://a/api", "GET");
+    let [Effect::Answer { verdict: Verdict::Answer(answer), .. }] = &effects[..] else {
+        panic!("{effects:?}")
+    };
+    assert_eq!((answer.status, answer.headers.len()), (204, 1));
+    let effects = paused_request(&mut app, "1", "http://a/api", "OPTIONS");
+    assert!(matches!(&effects[..], [Effect::Answer { verdict: Verdict::Continue(_), .. }]));
+    assert!(keys(&mut app, "e").is_empty() && app.prompt.text().starts_with("204"), "edits its own rule");
+    keys(&mut app, "<Esc>");
+
+    // 아직 응답이 없는 주소에도 답을 만들 수 있다.
+    request(&mut app, "2", "http://a/new");
+    keys(&mut app, "Ge");
+    assert!(app.prompt.text().starts_with("200\ncontent-type: application/json"), "{}", app.prompt.text());
+}
+
+#[test]
+fn manages_rules() {
+    let mut app = app();
+    keys(&mut app, "3s");
+    assert!(keys(&mut app, "dd").is_empty() && app.status_is_error);
+    keys(&mut app, "a<BS><BS><BS><BS><BS>nope<CR>");
+    assert!(app.mode == Mode::Edit && app.status_is_error, "keeps what was typed");
+    keys(&mut app, "<C-c>");
+    assert_eq!(keys(&mut app, "a/ads/<CR>"), [Effect::SetRules(vec!["*/ads/*".into()])]);
+    assert_eq!(keys(&mut app, " "), [Effect::SetRules(vec![])]);
+    assert_eq!(keys(&mut app, "<CR><CR>"), [Effect::SetRules(vec!["*/ads/*".into()])]);
+    assert_eq!(press(&mut app, "dd", true), []);
+    assert_eq!(keys(&mut app, "dd"), [Effect::SetRules(vec![])]);
+}
+
+#[test]
+fn edits_files_through_rules() {
+    let mut app = with_code(80);
+    assert_eq!(keys(&mut app, "je"), []);
+    assert_eq!(app.prompt.cursor(), 15, "starts where the reader was");
+    assert_eq!(keys(&mut app, "//<C-s>"), [Effect::SetRules(vec!["http://a/x.js".into()])]);
+    assert!(app.code().unwrap().text.contains("\n//  let") && app.status.contains('r'));
+    let effects = paused_request(&mut app, "1", "http://a/x.js", "GET");
+    let [Effect::Answer { verdict: Verdict::Answer(answer), .. }] = &effects[..] else {
+        panic!("{effects:?}")
+    };
+    assert!(answer.body.contains("//  let") && answer.headers[0].1.starts_with("text/javascript"));
+    let effects = keys(&mut app, "q<CR>");
+    assert!(
+        matches!(&effects[..], [Effect::LoadCode(ExportItem::Resource { edited: Some(_), .. })]),
+        "{effects:?}"
+    );
+    assert_eq!(keys(&mut app, "dd"), [Effect::SetRules(vec![])]);
+}
+
+#[test]
+fn settings_survive_a_new_tab() {
+    let mut app = app();
+    assert!(matches!(&keys(&mut app, ":throttle 3g<CR>")[..], [Effect::Throttle(Some(_))]));
+    assert!(
+        matches!(&keys(&mut app, ":device 800x600<CR>")[..], [Effect::Emulate(Some(d))] if d.width == 800)
+    );
+    assert!(keys(&mut app, ":device 1x<CR>").is_empty() && app.status_is_error);
+    assert_eq!(app.badges(), ["3g", "800x600"]);
+    app.attach(target("u"));
+    assert_eq!(done(&mut app, Outcome::Attached(target("u"))).len(), 3);
+    assert_eq!(keys(&mut app, ":throttle off<CR>"), [Effect::Throttle(None)]);
+    assert_eq!(app.badges(), ["800x600"]);
+}
+
+#[test]
+fn shows_socket_messages() {
+    let mut app = app();
+    event(&mut app, "Network.webSocketCreated", json!({ "requestId": "w", "url": "ws://a/" }));
+    keys(&mut app, "3<CR>");
+    for (method, text) in [("webSocketFrameSent", "안녕"), ("webSocketFrameReceived", "응")] {
+        let frame = json!({ "opcode": 1, "payloadData": text });
+        event(
+            &mut app,
+            &format!("Network.{method}"),
+            json!({ "requestId": "w", "timestamp": 1.0, "response": frame }),
+        );
+    }
+    let shown = pager(&app).lines.join("\n");
+    assert!(shown.contains("↑ 안녕\n↓ 응"), "{shown}");
+    assert_eq!(keys(&mut app, "yy"), export(ExportItem::Text("안녕\n응".into())));
 }

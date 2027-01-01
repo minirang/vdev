@@ -69,13 +69,36 @@ pub enum Action {
     Increase,
     Decrease,
     NewRule,
+    Break,
+    BreakIf,
+    Continue,
+    StepOver,
+    StepInto,
+    StepOut,
+    Block,
 }
 
 impl Action {
     /// 데이터나 페이지를 바꾸는 키. 붙여넣은 글자로는 동작하지 않게 한다.
     pub fn is_risky(self) -> bool {
         use Action::*;
-        matches!(self, Quit | Delete | Reload | HardReload | Toggle | Undo | Redo | Increase | Decrease)
+        matches!(
+            self,
+            Quit | Delete
+                | Reload
+                | HardReload
+                | Toggle
+                | Undo
+                | Redo
+                | Increase
+                | Decrease
+                | Break
+                | Continue
+                | StepOver
+                | StepInto
+                | StepOut
+                | Block
+        )
     }
 }
 
@@ -106,6 +129,10 @@ impl Keys {
             KeyCode::PageUp => return Some(Action::HalfUp),
             KeyCode::Home => return Some(Action::Top),
             KeyCode::End => return Some(Action::Bottom),
+            KeyCode::F(8) => return Some(Action::Continue),
+            KeyCode::F(10) => return Some(Action::StepOver),
+            KeyCode::F(11) if key.modifiers.contains(KeyModifiers::SHIFT) => return Some(Action::StepOut),
+            KeyCode::F(11) => return Some(Action::StepInto),
             _ => return None,
         };
         if key.modifiers.contains(KeyModifiers::ALT) {
@@ -164,6 +191,12 @@ impl Keys {
             (None, 'o') => Some(Action::NewRule),
             (None, ' ') => Some(Action::Toggle),
             (None, 'u') => Some(Action::Undo),
+            (None, 'b') => Some(Action::Break),
+            (None, 'B') => Some(Action::BreakIf),
+            (None, 'c') => Some(Action::Continue),
+            (None, 'L') => Some(Action::StepInto),
+            (None, 'H') => Some(Action::StepOut),
+            (None, 'x') => Some(Action::Block),
             _ => None,
         }
     }

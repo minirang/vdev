@@ -85,8 +85,8 @@ impl LineEdit {
         LineResult::Editing
     }
 
-    pub fn move_to_start(&mut self) {
-        self.cursor = 0;
+    pub fn move_to(&mut self, at: usize) {
+        self.cursor = self.text.floor_char_boundary(at);
     }
 
     fn line_start(&self) -> usize {
@@ -98,24 +98,8 @@ impl LineEdit {
         end.map_or(self.text.len(), |n| self.cursor + n)
     }
 
-    /// 화면 폭에 맞춰 나눈 줄.
     pub fn rows(&self, width: usize) -> Vec<Range<usize>> {
-        let mut rows = Vec::new();
-        let (mut start, mut used) = (0, 0);
-        for (n, c) in self.text.char_indices() {
-            if c == '\n' {
-                rows.push(start..n);
-                (start, used) = (n + 1, 0);
-                continue;
-            }
-            if used + shown_width(c) > width && n > start {
-                rows.push(start..n);
-                (start, used) = (n, 0);
-            }
-            used += shown_width(c);
-        }
-        rows.push(start..self.text.len());
-        rows
+        split_rows(&self.text, width)
     }
 
     /// 커서의 줄과 열.
@@ -155,6 +139,26 @@ impl LineEdit {
         self.text.replace_range(start..self.cursor, "");
         self.cursor = start;
     }
+}
+
+/// 화면 폭에 맞춰 나눈 줄.
+pub fn split_rows(text: &str, width: usize) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    for (n, c) in text.char_indices() {
+        if c == '\n' {
+            rows.push(start..n);
+            (start, used) = (n + 1, 0);
+            continue;
+        }
+        if used + shown_width(c) > width && n > start {
+            rows.push(start..n);
+            (start, used) = (n, 0);
+        }
+        used += shown_width(c);
+    }
+    rows.push(start..text.len());
+    rows
 }
 
 /// `text::clean`이 보여 주는 폭.

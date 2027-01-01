@@ -3,6 +3,9 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::cdp::tab::{frame_of_node, tagged};
+use crate::text::readable_url;
+
 pub type NodeId = i64;
 
 const ELEMENT: i64 = 1;
@@ -48,7 +51,10 @@ struct Node {
     /// 아직 받지 않았으면 `None`.
     children: Option<Vec<NodeId>>,
     child_count: usize,
-    shadow_roots: Vec<NodeId>,
+    /// 섀도 루트와, iframe 안의 문서.
+    roots: Vec<NodeId>,
+    /// iframe이 띄우는 프레임의 id.
+    frame: Option<String>,
     open: bool,
 }
 
@@ -56,6 +62,8 @@ struct Node {
 pub struct DomTree {
     nodes: HashMap<NodeId, Node>,
     root: NodeId,
+    /// 다른 프로세스에서 도는 iframe의 문서. `<iframe>`보다 먼저 올 수 있다.
+    frames: HashMap<String, NodeId>,
     rows: OnceCell<Vec<Row>>,
     pub selected: NodeId,
 }
@@ -63,14 +71,30 @@ pub struct DomTree {
 impl DomTree {
     pub fn from_document(root: &Value) -> DomTree {
         let mut tree = DomTree::default();
-        tree.root = tree.insert(root, None).unwrap_or_default();
-        for (id, node) in &mut tree.nodes {
-            node.open = *id == tree.root || matches!(node.name.as_str(), "html" | "body");
-            if node.kind == ELEMENT && node.parent == Some(tree.root) {
-                tree.selected = *id;
+        tree.load(root);
+        tree
+    }
+
+    /// 탭의 문서를 바꾼다. 다른 프로세스에서 온 iframe의 문서는 남긴다.
+    pub fn load(&mut self, root: &Value) {
+        self.reset();
+        self.root = self.insert(root, None).unwrap_or_default();
+        let is_html = |n: &&NodeId| self.nodes.get(n).is_some_and(|n| n.kind == ELEMENT);
+        let children = self.nodes.get(&self.root).and_then(|n| n.children.as_ref());
+        self.selected = children.and_then(|c| c.iter().find(is_html)).copied().unwrap_or_default();
+    }
+
+    pub fn reset(&mut self) {
+        self.nodes.retain(|id, _| frame_of_node(*id) > 0);
+        for root in self.frames.values() {
+            if let Some(root) = self.nodes.get_mut(root)
+                && root.parent.is_some_and(|p| frame_of_node(p) == 0)
+            {
+                root.parent = None;
             }
         }
-        tree
+        (self.root, self.selected) = (0, 0);
+        self.rows.take();
     }
 
     pub fn apply(&mut self, method: &str, params: &Value) -> DomChange {
@@ -82,6 +106,29 @@ impl DomTree {
         let text = |key: &str| params[key].as_str().map(String::from);
         match method {
             "DOM.documentUpdated" => return Some(DomChange::Reload),
+            "DOM.frameDocument" => {
+                let frame = text("frameId")?;
+                self.drop_frame(&frame);
+                let root = self.insert(&params["root"], None)?;
+                let mut nodes = self.nodes.iter();
+                let outside = |id: &NodeId| frame_of_node(*id) != frame_of_node(root);
+                let owner = nodes.find(|(id, n)| n.frame.as_ref() == Some(&frame) && outside(id));
+                let owner = owner.map(|(id, _)| *id);
+                self.frames.insert(frame, root);
+                if let Some(owner) = owner {
+                    self.nodes.get_mut(&owner)?.roots.push(root);
+                    self.nodes.get_mut(&root)?.parent = Some(owner);
+                }
+            }
+            "DOM.frameGone" => {
+                let frame = text("frameId")?;
+                // 같은 iframe이 이미 다른 프로세스로 옮겨 갔으면 새 문서를 지우지 않는다.
+                let root = *self.frames.get(&frame)?;
+                if Some(frame_of_node(root)) != params["session"].as_u64() {
+                    return None;
+                }
+                self.drop_frame(&frame);
+            }
             "DOM.setChildNodes" => {
                 let parent = id("parentId")?;
                 for child in self.nodes.get_mut(&parent)?.children.take().unwrap_or_default() {
@@ -113,12 +160,12 @@ impl DomTree {
                 self.nodes.get(&host)?;
                 if !is_user_agent(&params["root"]) {
                     let root = self.insert(&params["root"], Some(host))?;
-                    self.nodes.get_mut(&host)?.shadow_roots.push(root);
+                    self.nodes.get_mut(&host)?.roots.push(root);
                 }
             }
             "DOM.shadowRootPopped" => {
                 let (host, root) = (id("hostId")?, id("rootId")?);
-                self.nodes.get_mut(&host)?.shadow_roots.retain(|r| *r != root);
+                self.nodes.get_mut(&host)?.roots.retain(|r| *r != root);
                 self.remove(root);
             }
             "DOM.childNodeCountUpdated" => {
@@ -182,6 +229,54 @@ impl DomTree {
         node.open = true;
         self.rows.take();
         node.children.is_none() && node.child_count > 0
+    }
+
+    /// 펼친 iframe에서, 아직 내용을 받지 않은 문서.
+    pub fn unloaded_document(&self, id: NodeId) -> Option<NodeId> {
+        let unloaded = |id: &&NodeId| self.nodes.get(id).is_some_and(|n| n.children.is_none());
+        self.nodes.get(&id)?.roots.iter().find(unloaded).copied()
+    }
+
+    /// 노드가 든 iframe의 id. 탭의 문서에 있으면 `None`.
+    pub fn frame_of(&self, id: NodeId) -> Option<String> {
+        let mut next = Some(id);
+        while let Some(id) = next {
+            let node = self.nodes.get(&id)?;
+            if let Some(owner) = node.parent.filter(|_| node.kind == DOCUMENT) {
+                let frame = self.nodes.get(&owner)?.frame.as_ref()?;
+                return Some(tagged(frame_of_node(id), frame));
+            }
+            next = node.parent;
+        }
+        None
+    }
+
+    /// 다른 프로세스에서 도는 iframe인지.
+    pub fn is_outside(&self, frame: &str) -> bool {
+        self.frames.contains_key(frame)
+    }
+
+    /// iframe 안의 노드면 탭의 문서에서 그것을 품은 `<iframe>`.
+    pub fn outermost(&self, id: NodeId) -> NodeId {
+        let (mut next, mut found) = (Some(id), id);
+        while let Some(node) = next.and_then(|id| self.nodes.get(&id)) {
+            if let Some(owner) = node.parent.filter(|_| node.kind == DOCUMENT) {
+                found = owner;
+            }
+            next = node.parent;
+        }
+        found
+    }
+
+    fn drop_frame(&mut self, frame: &str) {
+        let Some(root) = self.frames.remove(frame) else { return };
+        self.rows.take();
+        if let Some(owner) = self.nodes.get(&root).and_then(|n| n.parent)
+            && let Some(owner) = self.nodes.get_mut(&owner)
+        {
+            owner.roots.retain(|r| *r != root);
+        }
+        self.remove(root);
     }
 
     pub fn collapse(&mut self, id: NodeId) {
@@ -283,7 +378,18 @@ impl DomTree {
             Some(list.filter_map(|v| self.insert(v, Some(id))).collect::<Vec<_>>())
         };
         let children = insert_all("children");
-        let shadow_roots = insert_all("shadowRoots").unwrap_or_default();
+        let mut roots = insert_all("shadowRoots").unwrap_or_default();
+        roots.extend(self.insert(&json["contentDocument"], Some(id)));
+        let kind = json["nodeType"].as_i64()?;
+        let frame = json["frameId"].as_str().map(String::from);
+        // 프레임의 문서와 `<html>`에도 같은 id가 있다. 바깥에서 온 노드만 부모가 된다.
+        let outside = |root: &NodeId| frame_of_node(*root) != frame_of_node(id);
+        if let Some(root) = frame.as_ref().and_then(|f| self.frames.get(f)).copied().filter(outside)
+            && let Some(document) = self.nodes.get_mut(&root)
+        {
+            document.parent = Some(id);
+            roots.push(root);
+        }
         let text = |key: &str| json[key].as_str().unwrap_or_default();
         let name = match json["shadowRootType"].as_str() {
             Some(mode) => format!("#shadow-root ({mode})"),
@@ -292,14 +398,15 @@ impl DomTree {
         };
         let node = Node {
             parent,
-            kind: json["nodeType"].as_i64()?,
+            kind,
+            open: kind == DOCUMENT || matches!(name.as_str(), "html" | "body"),
             name,
-            value: text("nodeValue").into(),
+            value: text(if kind == DOCUMENT { "documentURL" } else { "nodeValue" }).into(),
             attributes: attribute_pairs(&json["attributes"]),
             children,
             child_count: json["childNodeCount"].as_u64().unwrap_or_default() as usize,
-            shadow_roots,
-            open: false,
+            roots,
+            frame,
         };
         self.nodes.insert(id, node);
         Some(id)
@@ -310,7 +417,13 @@ impl DomTree {
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
             if let Some(node) = self.nodes.remove(&id) {
-                stack.extend(node.children.into_iter().flatten().chain(node.shadow_roots));
+                for child in node.children.into_iter().flatten().chain(node.roots) {
+                    match self.nodes.get_mut(&child) {
+                        // `<iframe>`이 다시 들어오면 이어 붙인다.
+                        Some(root) if self.frames.values().any(|r| *r == child) => root.parent = None,
+                        _ => stack.push(child),
+                    }
+                }
             }
             if self.selected == id {
                 self.selected = top.unwrap_or_default();
@@ -330,8 +443,11 @@ impl DomTree {
                     || self.visible_children(id).next().is_some());
             let fold = match (has_children, node.open) {
                 (false, _) => Fold::Leaf,
-                (true, false) => Fold::Closed,
-                (true, true) => Fold::Open,
+                // 펼쳐 두었어도 내용을 받기 전이면 접힌 것으로 보인다.
+                (true, open) => match open && self.visible_children(id).next().is_some() {
+                    true => Fold::Open,
+                    false => Fold::Closed,
+                },
             };
             rows.push(Row { node: id, depth, fold, label: label(node, inline) });
             if fold == Fold::Open {
@@ -346,8 +462,8 @@ impl DomTree {
     fn visible_children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let node = self.nodes.get(&id);
         let children = node.into_iter().flat_map(|n| n.children.iter().flatten());
-        let shadow_roots = node.into_iter().flat_map(|n| &n.shadow_roots);
-        shadow_roots.chain(children).copied().filter(|c| !self.is_blank(*c))
+        let roots = node.into_iter().flat_map(|n| &n.roots);
+        roots.chain(children).copied().filter(|c| !self.is_blank(*c))
     }
 
     fn is_blank(&self, id: NodeId) -> bool {
@@ -358,7 +474,7 @@ impl DomTree {
     fn inline_text(&self, node: &Node) -> Option<&str> {
         let [child] = node.children.as_deref()? else { return None };
         let child = self.nodes.get(child)?;
-        let inline = node.kind == ELEMENT && node.shadow_roots.is_empty() && child.kind == TEXT;
+        let inline = node.kind == ELEMENT && node.roots.is_empty() && child.kind == TEXT;
         (inline && !child.value.trim().is_empty()).then_some(child.value.as_str())
     }
 }
@@ -392,7 +508,7 @@ fn label(node: &Node, inline: Option<&str>) -> String {
         TEXT => format!("\"{}\"", shorten(&node.value)),
         COMMENT => format!("<!-- {} -->", shorten(&node.value)),
         DOCTYPE => format!("<!DOCTYPE {}>", node.name),
-        DOCUMENT => "#document".into(),
+        DOCUMENT => format!("#document {}", shorten(&readable_url(&node.value))),
         _ => node.name.clone(),
     }
 }
@@ -441,6 +557,84 @@ fn css_escape(s: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `n`번 세션에서 온 노드의 id.
+    fn other(n: i64, id: i64) -> i64 {
+        n << 32 | id
+    }
+
+    fn iframe(id: NodeId, frame: &str) -> Value {
+        let mut v = el(id, "iframe", &[], vec![]);
+        v["frameId"] = frame.into();
+        v
+    }
+
+    fn document(id: NodeId, url: &str, children: Vec<Value>) -> Value {
+        json!({ "nodeId": id, "nodeType": 9, "nodeName": "#document", "localName": "", "documentURL": url,
+            "childNodeCount": children.len(), "children": children })
+    }
+
+    #[test]
+    fn shows_documents_inside_iframes() {
+        let mut same = iframe(5, "S");
+        same["contentDocument"] = document(6, "http://a/in", vec![]);
+        same["contentDocument"]["childNodeCount"] = 1.into();
+        same["contentDocument"].as_object_mut().unwrap().remove("children");
+        let mut tree = page(vec![same]);
+        assert_eq!(body(&tree), ["  +<iframe>"]);
+        assert!(!tree.expand(5) && tree.unloaded_document(5) == Some(6));
+        let html = el(7, "html", &[], vec![el(8, "p", &[], vec![])]);
+        tree.apply("DOM.setChildNodes", &json!({ "parentId": 6, "nodes": [html] }));
+        assert_eq!(body(&tree), ["  -<iframe>", "   -#document http://a/in", "    -<html>", "      <p>"]);
+        assert_eq!((tree.frame_of(8).as_deref(), tree.frame_of(5), tree.outermost(8)), (Some("S"), None, 5));
+        assert_eq!(tree.selector(8).as_deref(), Some("html > p"));
+    }
+
+    #[test]
+    fn joins_iframes_from_other_processes() {
+        let mut tree = page(vec![]);
+        let doc = |n| {
+            let mut doc = document(other(n, 1), "http://b/", vec![el(other(n, 2), "html", &[], vec![])]);
+            doc["frameId"] = "X".into();
+            doc["children"][0]["frameId"] = "X".into();
+            doc
+        };
+        // `<iframe>`보다 문서가 먼저 와도 된다.
+        tree.apply("DOM.frameDocument", &json!({ "frameId": "X", "root": doc(1) }));
+        tree.apply(
+            "DOM.childNodeInserted",
+            &json!({ "parentNodeId": 4, "previousNodeId": 0, "node": iframe(5, "X") }),
+        );
+        tree.expand(5);
+        let shown = ["  -<iframe>", "   -#document http://b/", "     <html>"];
+        assert_eq!(body(&tree), shown);
+        assert_eq!(tree.frame_of(other(1, 2)).as_deref(), Some("f1#X"));
+        tree.selected = other(1, 2);
+
+        // 문서를 다시 받아도 iframe의 문서는 남는다.
+        let html = el(3, "html", &[], vec![el(4, "body", &[], vec![iframe(9, "X")])]);
+        tree.load(&document(1, "", vec![json!({ "nodeId": 2, "nodeType": 10 }), html]));
+        tree.expand(9);
+        assert_eq!(body(&tree), shown);
+
+        // 다른 프로세스로 옮겨 간 뒤에 온 이전 세션의 끝은 무시한다.
+        tree.selected = other(1, 2);
+        tree.apply("DOM.frameDocument", &json!({ "frameId": "X", "root": doc(2) }));
+        assert_eq!(tree.selected, 9);
+        tree.apply("DOM.frameGone", &json!({ "frameId": "X", "session": 1 }));
+        assert_eq!(body(&tree), shown);
+        // 새 문서를 기다리는 동안 온 이벤트가 이전 문서에 붙지 않는다.
+        tree.apply("DOM.frameDocument", &json!({ "frameId": "X", "root": null }));
+        assert_eq!(body(&tree), ["   <iframe>"]);
+        let again = el(other(2, 9), "div", &[], vec![el(other(2, 2), "html", &[], vec![])]);
+        let event = json!({ "parentNodeId": other(2, 2), "previousNodeId": 0, "node": again });
+        assert_eq!(tree.apply("DOM.childNodeInserted", &event), DomChange::None);
+        tree.apply("DOM.frameDocument", &json!({ "frameId": "X", "root": doc(2) }));
+        assert_eq!(body(&tree), shown);
+        tree.apply("DOM.frameGone", &json!({ "frameId": "X", "session": 2 }));
+        assert_eq!(body(&tree), ["   <iframe>"]);
+        assert_eq!(tree.nodes.len(), 5);
+    }
 
     fn el(id: NodeId, name: &str, attrs: &[&str], children: Vec<Value>) -> Value {
         json!({ "nodeId": id, "nodeType": 1, "nodeName": name.to_uppercase(), "localName": name, "nodeValue": "",

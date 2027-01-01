@@ -1,13 +1,16 @@
-//! 페이지 고치기. 스타일 선언, 노드의 HTML, 스토리지 값.
+//! 페이지 고치기. 스타일 선언, 노드의 HTML, 스토리지 값, 파일.
 
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::debug::Breakpoint;
+use super::intercept::Held;
 use super::styles::{Block, StyleKind, StyleLine, nudge};
 use super::*;
+use crate::cdp::tab::{FrameNo, frame_of_node, split_tag};
 
-/// 이보다 큰 HTML은 한 줄씩 고치기에 너무 크고, 키를 누를 때마다 느려진다.
-const MAX_HTML: usize = 256 << 10;
+/// 이보다 큰 내용은 한 줄씩 고치기에 너무 크고, 키를 누를 때마다 느려진다.
+const MAX_TEXT: usize = 256 << 10;
 
 const NODE_GONE: &str = "페이지가 새로고침되어 고치던 요소가 없습니다. Esc를 두 번 누르고 다시 고르세요";
 
@@ -36,8 +39,27 @@ pub enum Edit {
         html: String,
     },
     Remove(NodeId),
-    Undo,
-    Redo,
+    /// 스타일시트 전체를 바꾼다.
+    Sheet {
+        sheet: String,
+        text: String,
+    },
+    /// 되돌리기 기록은 iframe마다 따로 있다.
+    Undo(FrameNo),
+    Redo(FrameNo),
+}
+
+impl Edit {
+    pub fn session(&self) -> FrameNo {
+        match self {
+            Edit::Style { sheet, .. } | Edit::Selector { sheet, .. } | Edit::Sheet { sheet, .. } => {
+                split_tag(sheet).0
+            }
+            Edit::Rule { frame, .. } => split_tag(frame).0,
+            Edit::Html { node, .. } | Edit::Remove(node) => frame_of_node(*node),
+            Edit::Undo(session) | Edit::Redo(session) => *session,
+        }
+    }
 }
 
 /// 입력 줄이나 편집기에서 고치고 있는 대상.
@@ -67,6 +89,36 @@ pub(super) enum Editing {
         page: String,
         area: Area,
     },
+    /// 중단점의 조건.
+    Condition(Breakpoint),
+    /// 멈춘 요청.
+    Request(Box<Held>),
+    /// 주소가 `pattern`인 요청에 줄 응답.
+    Answer {
+        pattern: String,
+        file: bool,
+    },
+    /// 가로채기 규칙. 번호가 없으면 새 규칙.
+    Pattern(Option<usize>),
+    File {
+        resource: Resource,
+        sheet: Option<String>,
+    },
+}
+
+impl Editing {
+    /// 여러 줄 편집기에서 고치는 것인지.
+    fn is_long(&self) -> bool {
+        matches!(
+            self,
+            Editing::Html(_)
+                | Editing::Storage { .. }
+                | Editing::Cookie { .. }
+                | Editing::Request(_)
+                | Editing::Answer { .. }
+                | Editing::File { .. }
+        )
+    }
 }
 
 pub(super) struct Session {
@@ -81,7 +133,7 @@ pub(super) struct Session {
 /// 스타일의 위치를 믿을 수 있는지. 고친 뒤 새 위치를 받기 전에 또 고치면 옛 위치에 쓰게 된다.
 #[derive(Default)]
 pub(super) struct Positions {
-    in_flight: usize,
+    pub(super) in_flight: usize,
     stale: bool,
 }
 
@@ -107,15 +159,33 @@ pub struct Editor<'a> {
 }
 
 impl App {
-    fn begin_edit(&mut self, what: Editing, text: &str) {
+    pub(super) fn begin_edit(&mut self, what: Editing, text: &str) {
         self.mode = Mode::Edit;
-        self.prompt.multiline =
-            matches!(what, Editing::Html(_) | Editing::Storage { .. } | Editing::Cookie { .. });
+        self.prompt.multiline = what.is_long();
         self.prompt.set(text);
         if self.prompt.multiline {
-            self.prompt.move_to_start();
+            self.prompt.move_to(0);
         }
         self.editing = Some(Session { what, original: text.into(), top: 0, leaving: false });
+    }
+
+    /// 적용하지 못한 내용을 잃지 않게 다시 연다.
+    pub(super) fn reopen_editor(&mut self, what: Editing, text: &str, error: String) {
+        self.begin_edit(what, text);
+        if let Some(session) = &mut self.editing {
+            session.original.clear();
+        }
+        self.error(error);
+    }
+
+    /// 한 줄씩 고치기에 너무 크면 알리고 `false`.
+    pub(super) fn fits_editor(&mut self, text: &str) -> bool {
+        let fits = text.len() <= MAX_TEXT;
+        if !fits {
+            let size = human_size(text.len() as u64);
+            self.error(format!("{size}라서 여기서 고치기에는 너무 큽니다. :w 파일로 저장할 수는 있습니다"));
+        }
+        fits
     }
 
     /// 입력 줄 앞에 보일 이름.
@@ -124,6 +194,8 @@ impl App {
             Some(Editing::Selector { .. }) => " SELECTOR ",
             Some(Editing::Rule) => " NEW RULE ",
             Some(Editing::Item { .. }) => " 이름=값 ",
+            Some(Editing::Condition(_)) => " 조건 ",
+            Some(Editing::Pattern(_)) => " RULE ",
             _ => " STYLE ",
         }
     }
@@ -151,6 +223,14 @@ impl App {
         if let Some(Session { what: Editing::Html(node), .. }) = &mut self.editing {
             *node = None;
             self.error(NODE_GONE);
+        }
+    }
+
+    /// iframe이 새로고침되면 같은 번호가 다른 노드를 가리킬 수 있다.
+    pub(super) fn lose_edited_node_in(&mut self, session: FrameNo) {
+        let inside = |s: &Session| matches!(s.what, Editing::Html(Some(n)) if frame_of_node(n) == session);
+        if self.editing.as_ref().is_some_and(inside) {
+            self.lose_edited_node();
         }
     }
 
@@ -204,9 +284,7 @@ impl App {
         }
         match session.what {
             Editing::Html(None) => {
-                self.begin_edit(Editing::Html(None), &text);
-                self.editing.as_mut().unwrap().original.clear();
-                self.error(NODE_GONE);
+                self.reopen_editor(Editing::Html(None), &text, NODE_GONE.into());
                 vec![]
             }
             Editing::Html(Some(node)) => {
@@ -220,10 +298,32 @@ impl App {
             Editing::Cookie { page, old } => {
                 vec![Effect::SetCookie { page, old, original: session.original, text }]
             }
-            Editing::Declaration { .. } | Editing::Selector { .. } | Editing::Rule | Editing::Item { .. } => {
-                vec![]
-            }
+            Editing::Request(held) => self.submit_request(*held, text),
+            Editing::Answer { pattern, file } => self.submit_answer(pattern, file, text),
+            Editing::File { resource, sheet } => self.submit_file(resource, sheet, text),
+            _ => vec![],
         }
+    }
+
+    /// Sources에서 연 파일을 고친다. 보던 줄에서 시작한다.
+    pub(super) fn edit_file(&mut self) -> Vec<Effect> {
+        let Some(code) = self.code() else { return vec![] };
+        let (item, text) = (code.item.clone(), code.text.clone());
+        let at = code.rows.get(code.cursor).map_or(0, |r| r.range.start);
+        let ExportItem::Resource { mut resource, sheet, .. } = item else { return vec![] };
+        if resource.frame.is_empty() {
+            // 멈춘 자리에서 연 파일도 목록에 있으면 고칠 수 있다.
+            let Some(known) = self.sources.iter().find(|r| r.url == resource.url) else {
+                self.error("파일이 아니라 페이지가 만든 코드라서 고칠 수 없습니다");
+                return vec![];
+            };
+            resource = known.clone();
+        }
+        if self.fits_editor(&text) {
+            self.begin_edit(Editing::File { resource, sheet }, &text);
+            self.prompt.move_to(at);
+        }
+        vec![]
     }
 
     // --- HTML과 스토리지 ---
@@ -251,7 +351,12 @@ impl App {
                 }
                 vec![]
             }
-            _ => self.wrong_view("e", "Elements와 Application"),
+            View::Network => self.edit_request(),
+            View::Sources => match self.sources.get(self.cursor()).cloned() {
+                Some(resource) => self.open_code(resource, None, true),
+                None => vec![],
+            },
+            _ => self.wrong_view("e", "Elements, Network, Sources, Application"),
         }
     }
 
@@ -282,7 +387,7 @@ impl App {
         if !waiting || self.dom.rows().get(self.cursor()).is_none_or(|r| r.node != node) {
             return;
         }
-        if html.len() > MAX_HTML {
+        if html.len() > MAX_TEXT {
             let size = human_size(html.len() as u64);
             return self.error(format!("{size}라서 한 번에 고치기에는 너무 큽니다. 안쪽 요소를 고르세요"));
         }
@@ -301,24 +406,22 @@ impl App {
         self.replaced = place.map(|(parent, index)| Place { node, parent, index, open });
     }
 
-    pub(super) fn history(&mut self, edit: Edit) -> Vec<Effect> {
-        let undo = edit == Edit::Undo;
+    pub(super) fn history(&mut self, undo: bool) -> Vec<Effect> {
         let (from, to) = match undo {
             true => (&mut self.undoable, &mut self.redoable),
             false => (&mut self.redoable, &mut self.undoable),
         };
-        if *from == 0 {
+        let Some(session) = from.pop() else {
             self.error(if undo {
                 "되돌릴 수정이 없습니다"
             } else {
                 "다시 할 수정이 없습니다"
             });
             return vec![];
-        }
-        *from -= 1;
-        *to += 1;
+        };
+        to.push(session);
         self.positions.in_flight += 1;
-        vec![Effect::Edit(edit)]
+        vec![Effect::Edit(if undo { Edit::Undo(session) } else { Edit::Redo(session) })]
     }
 
     pub(super) fn on_edited(&mut self, edit: Edit, result: Result<(), String>) -> Vec<Effect> {
@@ -334,23 +437,24 @@ impl App {
                 && self.mode == Mode::Normal
                 && self.popup.is_none()
             {
-                self.begin_edit(Editing::Html(self.dom.contains(node).then_some(node)), &html);
-                self.editing.as_mut().unwrap().original.clear();
+                let node = self.dom.contains(node).then_some(node);
+                self.reopen_editor(Editing::Html(node), &html, String::new());
             }
             self.error(format!("고치지 못했습니다: {error}"));
             return vec![];
         }
-        if !matches!(edit, Edit::Undo | Edit::Redo) {
-            self.undoable += 1;
-            self.redoable = 0;
+        if !matches!(edit, Edit::Undo(_) | Edit::Redo(_)) {
+            self.undoable.push(edit.session());
+            self.redoable.clear();
         }
         if let Edit::Rule { selector, .. } = &edit {
             self.added_rule = Some(selector.clone());
         }
         self.notice(match edit {
             Edit::Rule { .. } => "규칙을 넣었습니다. a로 선언을 추가하세요. u로 되돌리기",
-            Edit::Undo => "되돌렸습니다. Ctrl-r로 다시 하기",
-            Edit::Redo => "다시 했습니다. u로 되돌리기",
+            Edit::Sheet { .. } => "고쳤습니다. 새로고침해도 유지됩니다. 목록에서 dd로 원래대로",
+            Edit::Undo(_) => "되돌렸습니다. Ctrl-r로 다시 하기",
+            Edit::Redo(_) => "다시 했습니다. u로 되돌리기",
             Edit::Remove(_) => "지웠습니다. u로 되돌리기",
             _ => "고쳤습니다. u로 되돌리기",
         });
@@ -464,8 +568,8 @@ impl App {
                 | Action::NewRule
         );
         match action {
-            Action::Undo => return Some(self.history(Edit::Undo)),
-            Action::Redo => return Some(self.history(Edit::Redo)),
+            Action::Undo => return Some(self.history(true)),
+            Action::Redo => return Some(self.history(false)),
             Action::Whole => {
                 self.show_output(self.styles_text());
                 return Some(vec![]);
@@ -545,7 +649,8 @@ impl App {
                 vec![Effect::Edit(Edit::Selector { sheet, range, selector: line })]
             }
             Editing::Rule => {
-                let Some(frame) = self.target.as_ref().map(|t| t.id.clone()) else { return vec![] };
+                let page = self.target.as_ref().map(|t| t.id.clone());
+                let Some(frame) = self.dom.frame_of(self.dom.selected).or(page) else { return vec![] };
                 self.positions.in_flight += 1;
                 vec![Effect::Edit(Edit::Rule { frame, selector: line })]
             }
@@ -567,6 +672,8 @@ impl App {
                     vec![Effect::SetStorage { origin: origin(&page).into(), item }]
                 }
             },
+            Editing::Condition(old) => self.submit_condition(old, line),
+            Editing::Pattern(n) => self.submit_pattern(n, text),
             _ => vec![],
         }
     }
